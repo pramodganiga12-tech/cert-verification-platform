@@ -5,8 +5,12 @@ import { StudentRepository, StudentRecord } from '../repositories/StudentReposit
 import { AuditLogRepository } from '../repositories/AuditLogRepository.js';
 import { CertificateHashService } from './certificateHash.service.js';
 import { IpfsService } from './ipfs.service.js';
+import { BlockchainService } from './BlockchainService.js';
+import { Logger } from '../utils/logger.js';
 import { generateCertificateNumber } from '../utils/certNumberGenerator.js';
 import { BadRequestError, NotFoundError } from '../errors/AppError.js';
+
+const blockchainService = new BlockchainService();
 
 export interface CreateCertificateInput {
   institutionId: string;
@@ -95,6 +99,13 @@ export class CertificateService {
       status: 'ISSUED',
     });
 
+    // Notarize on EVM Smart Contract (Ganache / Hardhat)
+    try {
+      await blockchainService.issueCertificateOnChain(canonicalHash, ipfsRes.cid, created.id);
+    } catch (err: any) {
+      Logger.warn('[CertificateService] Blockchain notarization warning:', err?.message || err);
+    }
+
     await AuditLogRepository.create({
       id: crypto.randomUUID(),
       user_id: actorUserId || null,
@@ -140,6 +151,13 @@ export class CertificateService {
     }
 
     const updated = await CertificateRepository.updateStatus(id, 'REVOKED', reason);
+
+    // Revoke on EVM Smart Contract (Ganache / Hardhat)
+    try {
+      await blockchainService.revokeCertificateOnChain(cert.canonical_hash, reason);
+    } catch (err: any) {
+      Logger.warn('[CertificateService] Blockchain on-chain revocation warning:', err?.message || err);
+    }
 
     await AuditLogRepository.create({
       id: crypto.randomUUID(),

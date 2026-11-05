@@ -1,6 +1,6 @@
 import React from 'react';
 import { useNavigate, Link, useLocation } from 'react-router-dom';
-import { ShieldCheck, LayoutDashboard, Award, PlusCircle, Users, LogOut, ArrowLeft, Building, FileText, CheckCircle2, Activity } from 'lucide-react';
+import { ShieldCheck, LayoutDashboard, Award, PlusCircle, Users, LogOut, ArrowLeft, ArrowRight, Building, FileText, CheckCircle2, Activity } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { BlockchainScene3D } from './3d/BlockchainScene3D';
 
@@ -93,7 +93,7 @@ export const DashboardLayout: React.FC<DashboardLayoutProps> = ({ children, acti
               className="w-full flex items-center space-x-2 px-3 py-2 text-slate-400 hover:text-cyan-400 text-xs font-medium rounded-lg transition-colors"
             >
               <ArrowLeft className="w-4 h-4" />
-              <span>Public Verification</span>
+              <span>Platform Gateway</span>
             </Link>
 
             <button

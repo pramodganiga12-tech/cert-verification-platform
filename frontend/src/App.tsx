@@ -1,6 +1,7 @@
 import React from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { GatewayLandingPage } from './pages/GatewayLandingPage';
 import { LoginPage } from './pages/LoginPage';
 import { DashboardOverviewPage } from './pages/DashboardOverviewPage';
 import { CertificateRegistryPage } from './pages/CertificateRegistryPage';
@@ -11,6 +12,11 @@ import { PublicVerificationPage } from './pages/PublicVerificationPage';
 import { InstitutionVerificationPage } from './pages/InstitutionVerificationPage';
 import { CertificateDetailPage } from './pages/CertificateDetailPage';
 import { HowItWorksPage } from './pages/HowItWorksPage';
+import { VerifierLoginPage } from './pages/VerifierLoginPage';
+import { VerifierDashboardPage } from './pages/VerifierDashboardPage';
+import { VerifierQRScannerPage } from './pages/VerifierQRScannerPage';
+import { VerifierSearchPage } from './pages/VerifierSearchPage';
+import { VerifierHistoryPage } from './pages/VerifierHistoryPage';
 import { PageTransition } from './components/animation/PageTransition';
 
 const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -27,22 +33,32 @@ export default function App() {
       <BrowserRouter>
         <PageTransition>
           <Routes>
-            {/* Main Verification Platform Landing & Scanner Page */}
-            <Route path="/" element={<PublicVerificationPage />} />
+            {/* Top-Level CertTrust EVM Architecture Gateway */}
+            <Route path="/" element={<GatewayLandingPage />} />
+
+            {/* Quick Public Standalone Verification Page */}
             <Route path="/verify" element={<PublicVerificationPage />} />
 
-            {/* Certificate Detail Page (3D Viewer & Audit Trail) */}
-            <Route path="/detail" element={<CertificateDetailPage />} />
-            <Route path="/detail/:id" element={<CertificateDetailPage />} />
+            {/* ========================================================= */}
+            {/* 1. VERIFIER PORTAL ROUTES                                 */}
+            {/* ========================================================= */}
+            <Route path="/verifier" element={<Navigate to="/verifier/dashboard" replace />} />
+            <Route path="/verifier/login" element={<VerifierLoginPage />} />
+            <Route path="/verifier/dashboard" element={<VerifierDashboardPage />} />
+            <Route path="/verifier/qr" element={<VerifierQRScannerPage />} />
+            <Route path="/verifier/verify" element={<VerifierSearchPage />} />
+            <Route path="/verifier/history" element={<VerifierHistoryPage />} />
 
-            {/* How It Works Architecture Explainer */}
-            <Route path="/how-it-works" element={<HowItWorksPage />} />
-
-            {/* Student Credential Wallet & PDF Generator */}
-            <Route path="/wallet" element={<StudentWalletPage />} />
-
-            {/* Institution Admin Portal Sign-In */}
+            {/* ========================================================= */}
+            {/* 2. INSTITUTION PORTAL ROUTES                              */}
+            {/* ========================================================= */}
             <Route path="/login" element={<LoginPage />} />
+            <Route path="/institution/login" element={<LoginPage />} />
+            <Route path="/institution" element={<Navigate to="/dashboard" replace />} />
+            <Route path="/institution/dashboard" element={<Navigate to="/dashboard" replace />} />
+            <Route path="/institution/certificates" element={<Navigate to="/dashboard/certificates" replace />} />
+            <Route path="/institution/students" element={<Navigate to="/dashboard/students" replace />} />
+            <Route path="/institution/audit" element={<Navigate to="/dashboard/audit" replace />} />
 
             {/* Protected Institution Admin Dashboard Routes */}
             <Route
@@ -86,7 +102,15 @@ export default function App() {
               }
             />
 
-            {/* Fallback to Home */}
+            {/* ========================================================= */}
+            {/* 3. CREDENTIAL DETAILS & STUDENT WALLET                     */}
+            {/* ========================================================= */}
+            <Route path="/detail" element={<CertificateDetailPage />} />
+            <Route path="/detail/:id" element={<CertificateDetailPage />} />
+            <Route path="/how-it-works" element={<HowItWorksPage />} />
+            <Route path="/wallet" element={<StudentWalletPage />} />
+
+            {/* Fallback to Gateway */}
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </PageTransition>

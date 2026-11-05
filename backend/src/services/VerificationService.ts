@@ -8,6 +8,8 @@ import { IpfsService } from './ipfs.service.js';
 import { BlockchainService } from './BlockchainService.js';
 import { CertificateHashService } from './certificateHash.service.js';
 import { canonicalizeJSON } from '../utils/canonicalize.js';
+import { PdfParserService } from './pdfParser.service.js';
+import { PDFDocument } from 'pdf-lib';
 import { Logger } from '../utils/logger.js';
 
 export type FinalVerificationStatus = 'VALID' | 'INVALID_HASH' | 'REVOKED' | 'EXPIRED' | 'NOT_FOUND' | 'SUSPICIOUS';
@@ -151,17 +153,74 @@ export class VerificationService {
     let cert = await CertificateRepository.findByPdfHash(fileHash);
 
     if (!cert) {
-      // Try finding by embedded canonical hash or certificate number in PDF text
-      const textContent = buffer.toString('utf-8');
-      const hashMatch = textContent.match(/([a-fA-F0-9]{64})/);
-      if (hashMatch && hashMatch[1]) {
-        cert = await CertificateRepository.findByCanonicalHash(hashMatch[1]);
+      // 1. Try reading standard PDF metadata (Subject = canonicalHash, Title/Keywords = certNumber)
+      try {
+        const pdfDoc = await PDFDocument.load(buffer, { ignoreEncryption: true });
+        const subject = pdfDoc.getSubject();
+        if (subject && subject.length === 64 && /^[a-fA-F0-9]+$/.test(subject)) {
+          cert = await CertificateRepository.findByCanonicalHash(subject);
+        }
+        if (!cert) {
+          const title = pdfDoc.getTitle();
+          if (title) {
+            const certNumMatch = title.match(/(CERT-[A-Z0-9]+-[A-Z0-9]+)/);
+            if (certNumMatch && certNumMatch[1]) {
+              cert = await CertificateRepository.findByNumber(certNumMatch[1]);
+            }
+          }
+        }
+        if (!cert) {
+          const keywords = pdfDoc.getKeywords();
+          if (keywords) {
+            const tokens = keywords.split(/\s*[,; ]\s*/);
+            for (const token of tokens) {
+              if (token.length === 64 && /^[a-fA-F0-9]+$/.test(token)) {
+                cert = await CertificateRepository.findByCanonicalHash(token);
+                if (cert) break;
+              } else if (token.startsWith('CERT-')) {
+                cert = await CertificateRepository.findByNumber(token);
+                if (cert) break;
+              }
+            }
+          }
+        }
+      } catch {
+        // Fallback to text parsing
       }
 
+      // 2. Try parsing plain text via PdfParserService
       if (!cert) {
-        const certNumMatch = textContent.match(/(CERT-[A-Z0-9]+-[A-Z0-9]+)/);
-        if (certNumMatch && certNumMatch[1]) {
-          cert = await CertificateRepository.findByNumber(certNumMatch[1]);
+        try {
+          const analysis = await PdfParserService.analyzePdfBuffer(buffer);
+          if (analysis.extractedText) {
+            const hashMatch = analysis.extractedText.match(/([a-fA-F0-9]{64})/);
+            if (hashMatch && hashMatch[1]) {
+              cert = await CertificateRepository.findByCanonicalHash(hashMatch[1]);
+            }
+            if (!cert) {
+              const certNumMatch = analysis.extractedText.match(/(CERT-[A-Z0-9]+-[A-Z0-9]+)/);
+              if (certNumMatch && certNumMatch[1]) {
+                cert = await CertificateRepository.findByNumber(certNumMatch[1]);
+              }
+            }
+          }
+        } catch {
+          // Fallback
+        }
+      }
+
+      // 3. Raw buffer substring scan fallback
+      if (!cert) {
+        const textContent = buffer.toString('utf-8');
+        const hashMatch = textContent.match(/([a-fA-F0-9]{64})/);
+        if (hashMatch && hashMatch[1]) {
+          cert = await CertificateRepository.findByCanonicalHash(hashMatch[1]);
+        }
+        if (!cert) {
+          const certNumMatch = textContent.match(/(CERT-[A-Z0-9]+-[A-Z0-9]+)/);
+          if (certNumMatch && certNumMatch[1]) {
+            cert = await CertificateRepository.findByNumber(certNumMatch[1]);
+          }
         }
       }
     }

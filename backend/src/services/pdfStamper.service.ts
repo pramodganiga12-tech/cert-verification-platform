@@ -153,6 +153,20 @@ export class PdfStamperService {
       color: rgb(0.1, 0.3, 0.7),
     });
 
+    // Embed canonical hash identifier in readable text stream for automated verification engines
+    firstPage.drawText(`CANONICAL_HASH: ${input.canonicalHash}`, {
+      x: 30,
+      y: 12,
+      size: 3,
+      font: monoFont,
+      color: rgb(0.85, 0.88, 0.92),
+    });
+
+    // Embed standard document metadata for automated PDF parsers & inspection
+    pdfDoc.setTitle(`Academic Certificate ${input.certificateNumber}`);
+    pdfDoc.setSubject(input.canonicalHash);
+    pdfDoc.setKeywords([input.certificateNumber, input.canonicalHash, input.institutionName]);
+
     const pdfBytes = await pdfDoc.save();
     return Buffer.from(pdfBytes);
   }

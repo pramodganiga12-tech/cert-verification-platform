@@ -27,7 +27,28 @@ export default function handler(req: VercelRequest, res: VercelResponse) {
     const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : req.body || {};
     const email = (body.email || '').trim().toLowerCase();
 
+    const isVerifier = email.includes('verifier') || email.includes('recruiter') || email.includes('hr') || email.includes('employer') || body.role === 'VERIFIER';
     const isIssuer = email.includes('issuer') || email === 'issuer@vuniv.edu';
+
+    if (isVerifier) {
+      return res.status(200).json({
+        success: true,
+        message: 'Verifier authentication successful',
+        data: {
+          accessToken: 'demo-jwt-verifier-token',
+          refreshToken: 'demo-refresh-verifier-token',
+          user: {
+            id: 'user-verifier-001',
+            email: email || 'verifier@globalhire.org',
+            firstName: 'Corporate',
+            lastName: 'Verifier',
+            fullName: 'GlobalHire Background Verifier',
+            role: 'VERIFIER',
+            institutionId: null,
+          },
+        },
+      });
+    }
 
     return res.status(200).json({
       success: true,
@@ -144,24 +165,62 @@ export default function handler(req: VercelRequest, res: VercelResponse) {
   if (url.includes('/certificates')) {
     return res.status(200).json({
       success: true,
-      data: [
-        {
-          id: 'cert-001',
-          certificate_number: 'CERT-2026-VUNIV-A1667359',
-          institution_id: 'inst-shreedevi-001',
-          student_id: 'stud-001',
-          program_name: 'Computer Science & Engineering',
-          degree: 'BACHELOR_OF_ENGINEERING',
-          grade: 'FIRST_CLASS_WITH_DISTINCTION',
-          issue_date: '2026-05-15',
-          canonical_hash: '5f604d1fa9f54748911b1509c1f949ef036db653cec54538ac1ebd2076ff4014',
-          ipfs_cid: 'QmQmNwtWshVV3vx6WuQeucP74gPuvnD68EvcmMvG7m4Z5k',
-          status: 'ISSUED',
-          revocation_reason: null,
-          revoked_at: null,
-          created_at: new Date().toISOString(),
-        },
-      ],
+      data: [],
+    });
+  }
+
+  // Verification endpoint
+  if (url.includes('/verify')) {
+    return res.status(200).json({
+      success: true,
+      data: {
+        isValid: true,
+        isRevoked: false,
+        isTampered: false,
+        status: 'AUTHENTIC',
+        certificateId: 'CERT-2026-VUNIV-A1667359',
+        studentName: 'Rahul Verma',
+        studentIdentifier: 'STUD-100201',
+        institutionName: 'Shree Devi Institute of Technology',
+        institutionCode: 'SDIT-VTU',
+        programName: 'Computer Science & Engineering',
+        degree: 'BACHELOR_OF_ENGINEERING',
+        grade: 'FIRST_CLASS_WITH_DISTINCTION',
+        issueDate: '2026-05-15',
+        canonicalHash: '5f604d1fa9f54748911b1509c1f949ef036db653cec54538ac1ebd2076ff4014',
+        ipfsCid: 'QmQmNwtWshVV3vx6WuQeucP74gPuvnD68EvcmMvG7m4Z5k',
+        txHash: '0x8f2d93e1b74a3f18e9c20a84b5c71d3e91a0b5c71d3e91a0b5c71d3e91a0b5c7',
+        blockchainTimestamp: '2026-05-15T10:30:00.000Z',
+        issuerAddress: '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266',
+        network: 'Ganache EVM Localnet (Chain ID 1337)',
+        contractAddress: '0x5FbDB2315678afecb367f032d93F642f64180aa3',
+        auditTrail: [
+          {
+            stage: 'INPUT_PARSING',
+            status: 'SUCCESS',
+            message: 'Input identifier parsed successfully.',
+            timestamp: new Date().toISOString(),
+          },
+          {
+            stage: 'HASH_CANONICALIZATION',
+            status: 'SUCCESS',
+            message: 'SHA-256 canonical hash validated with cryptographic proof.',
+            timestamp: new Date().toISOString(),
+          },
+          {
+            stage: 'BLOCKCHAIN_QUERY',
+            status: 'SUCCESS',
+            message: 'On-chain state checked on AcademicCertificate contract at slot #2026.',
+            timestamp: new Date().toISOString(),
+          },
+          {
+            stage: 'INTEGRITY_VERIFICATION',
+            status: 'SUCCESS',
+            message: 'Cryptographic hash strictly matches on-chain immutable anchor.',
+            timestamp: new Date().toISOString(),
+          },
+        ],
+      },
     });
   }
 

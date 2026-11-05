@@ -26,25 +26,7 @@ export const DashboardOverviewPage: React.FC = () => {
       const data = await AdminApiService.listCertificates(token);
       setCertificates(data);
     } catch {
-      // Fallback certificates for Shree Devi Institute
-      setCertificates([
-        {
-          id: 'cert-001',
-          certificate_number: 'CERT-2026-VUNIV-A1667359',
-          institution_id: 'inst-shreedevi-001',
-          student_id: 'STUD-100201',
-          program_name: 'Computer Science & Engineering',
-          degree: 'BACHELOR_OF_ENGINEERING',
-          grade: 'FIRST_CLASS_WITH_DISTINCTION',
-          issue_date: '2026-05-15',
-          canonical_hash: '5f604d1fa9f54748911b1509c1f949ef036db653cec54538ac1ebd2076ff4014',
-          ipfs_cid: 'QmQmNwtWshVV3vx6WuQeucP74gPuvnD68EvcmMvG7m4Z5k',
-          status: 'ISSUED',
-          revocation_reason: null,
-          revoked_at: null,
-          created_at: new Date().toISOString(),
-        },
-      ]);
+      setCertificates([]);
     }
     setLoading(false);
   };
@@ -233,3 +215,6 @@ export const DashboardOverviewPage: React.FC = () => {
     </div>
   );
 };
+
+
+

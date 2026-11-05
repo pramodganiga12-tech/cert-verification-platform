@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, Link } from 'react-router-dom';
 import { ShieldCheck, Lock, Mail, ArrowRight, Key, Sparkles, Loader2, CheckCircle2, AlertCircle } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { AuthApiService } from '../services/authApi';
@@ -151,8 +151,14 @@ export const LoginPage: React.FC = () => {
           </button>
         </form>
 
-        {/* Footer */}
-        <div className="pt-2 text-center">
+        {/* Footer with Verifier Portal switch */}
+        <div className="pt-2 text-center border-t border-white/10 space-y-2">
+          <Link
+            to="/verifier/login"
+            className="inline-flex items-center space-x-1.5 text-xs text-emerald-400 hover:text-emerald-300 font-mono-custom transition-colors"
+          >
+            <span>Looking to verify a credential? Switch to Verifier Portal &rarr;</span>
+          </Link>
           <p className="text-[11px] text-slate-500 font-mono-custom">
             Secured by EVM Smart Contracts & IPFS Metadata Gateway
           </p>

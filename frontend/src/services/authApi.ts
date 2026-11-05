@@ -51,6 +51,23 @@ export class AuthApiService {
       };
     }
 
+    // Verifier Fallback
+    if (cleanEmail.includes('verifier') || cleanEmail.includes('recruiter') || cleanEmail.includes('hr') || cleanEmail.includes('employer')) {
+      return {
+        accessToken: 'demo-jwt-token-verifier-shreedevi',
+        refreshToken: 'demo-refresh-token-verifier-shreedevi',
+        user: {
+          id: 'user-verifier-001',
+          email: cleanEmail || 'verifier@globalhire.org',
+          firstName: 'Enterprise',
+          lastName: 'Verifier',
+          fullName: 'GlobalHire Background Verifier',
+          role: 'VERIFIER',
+          institutionId: null,
+        },
+      };
+    }
+
     // Super Admin Fallback
     return {
       accessToken: 'demo-jwt-token-admin-shreedevi',

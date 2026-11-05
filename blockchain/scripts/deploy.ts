@@ -10,20 +10,27 @@ async function main() {
     console.error("No signers available. Check PRIVATE_KEY in .env");
     process.exit(1);
   }
+
   const deployer = signers[0];
-  console.log("Deploying with account:", deployer.address);
-  console.log("Account balance:", (await ethers.provider.getBalance(deployer.address)).toString());
+  console.log("Deploying AcademicCertificate contract with account:", deployer.address);
+
+  const balance = await ethers.provider.getBalance(deployer.address);
+  console.log("Account balance:", ethers.formatEther(balance), "ETH");
 
   const Factory = await ethers.getContractFactory("AcademicCertificate");
   const contract = await Factory.deploy(deployer.address);
   await contract.waitForDeployment();
 
-  const address = await contract.getAddress();
-  console.log("\nAcademicCertificate deployed to:", address);
-  console.log("\nUpdate .env with: CONTRACT_ADDRESS=" + address);
+  const contractAddress = await contract.getAddress();
+  console.log("\nAcademicCertificate deployed successfully to address:", contractAddress);
+  console.log("Update .env with: CONTRACT_ADDRESS=" + contractAddress);
+
+  const ISSUER_ROLE = await contract.ISSUER_ROLE();
+  console.log("Default admin and issuer role assigned to:", deployer.address);
+  console.log("ISSUER_ROLE hash:", ISSUER_ROLE);
 }
 
 main().catch((error) => {
-  console.error(error);
+  console.error("Deployment failed:", error);
   process.exitCode = 1;
 });
