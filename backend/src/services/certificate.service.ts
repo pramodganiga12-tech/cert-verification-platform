@@ -6,11 +6,20 @@ import { AuditLogRepository } from '../repositories/AuditLogRepository.js';
 import { CertificateHashService } from './certificateHash.service.js';
 import { IpfsService } from './ipfs.service.js';
 import { BlockchainService } from './BlockchainService.js';
+import { PdfStamperService } from './pdfStamper.service.js';
+import { QrTokenService } from './qrToken.service.js';
+import { CryptoSignatureService } from './cryptoSignature.service.js';
+import {
+  assertNoProtectedOverrides,
+  isValidTemplateId,
+  sanitizeTemplateCustomization,
+} from './certificateTemplates.js';
+import { env } from '../config/env.js';
 import { Logger } from '../utils/logger.js';
 import { generateCertificateNumber } from '../utils/certNumberGenerator.js';
 import { BadRequestError, NotFoundError } from '../errors/AppError.js';
 
-const blockchainService = new BlockchainService();
+const getBlockchainService = () => BlockchainService.getInstance();
 
 export interface CreateCertificateInput {
   institutionId: string;
@@ -23,6 +32,9 @@ export interface CreateCertificateInput {
   grade?: string;
   issueDate?: string;
   pdfHash?: string;
+  originalPdfHash?: string;
+  templateId?: string;
+  templateConfig?: Record<string, unknown>;
 }
 
 export class CertificateService {
@@ -62,6 +74,22 @@ export class CertificateService {
       });
     }
 
+    if (input.templateId !== undefined && !isValidTemplateId(input.templateId)) {
+      throw new BadRequestError(`Unsupported certificate templateId: '${input.templateId}'`);
+    }
+    const templateId = isValidTemplateId(input.templateId) ? input.templateId : 'traditional_academic';
+
+    if (input.templateConfig !== undefined) {
+      const forbidden = assertNoProtectedOverrides(input.templateConfig);
+      if (forbidden.length > 0) {
+        throw new BadRequestError(
+          `Template customization cannot override protected fields: ${forbidden.join(', ')}`
+        );
+      }
+    }
+    const { config: sanitizedTemplateConfig } = sanitizeTemplateCustomization(templateId, input.templateConfig || null);
+    const templateConfigJson = JSON.stringify(sanitizedTemplateConfig);
+
     const certNumber = generateCertificateNumber(inst.code);
     const issueDate = input.issueDate || new Date().toISOString();
 
@@ -83,8 +111,10 @@ export class CertificateService {
     // Pin canonical metadata payload to IPFS
     const ipfsRes = await IpfsService.uploadJSON(JSON.parse(canonicalJson));
 
+    // Create DB record first so opaque QR token and attestation can reference certificate ID via FK
+    const originalPdfHash = input.originalPdfHash || input.pdfHash || null;
     const id = crypto.randomUUID();
-    const created = await CertificateRepository.create({
+    await CertificateRepository.create({
       id,
       certificate_number: certNumber,
       institution_id: inst.id,
@@ -94,16 +124,77 @@ export class CertificateService {
       grade: input.grade ? input.grade.trim() : null,
       issue_date: issueDate,
       canonical_hash: canonicalHash,
-      pdf_hash: input.pdfHash || null,
+      pdf_hash: null,
+      original_pdf_hash: originalPdfHash,
+      generated_pdf_hash: null,
       ipfs_cid: ipfsRes.cid,
+      template_id: templateId,
+      template_config: templateConfigJson,
       status: 'ISSUED',
     });
 
-    // Notarize on EVM Smart Contract (Ganache / Hardhat)
+    // 1. Issue unique CSPRNG opaque verification token (zero student PII)
+    const qrTokenResult = await QrTokenService.issueTokenForCertificate(id);
+
+    // 2. Finalize A4 landscape PDF document with template + token-backed QR
+    const finalizedPdf = await PdfStamperService.generateCertificatePdfWithLayout({
+      templateId,
+      templateConfig: sanitizedTemplateConfig,
+      certificateNumber: certNumber,
+      canonicalHash,
+      studentName: `${student.first_name} ${student.last_name}`,
+      studentIdentifier: student.student_identifier,
+      programName: input.programName.trim(),
+      degree: input.degree.trim(),
+      grade: input.grade ? input.grade.trim() : null,
+      institutionName: inst.name,
+      institutionCode: inst.code,
+      issueDate,
+      verificationUrl: qrTokenResult.verificationUrl,
+    });
+
+    // 3. Apply PDF-native PAdES/CMS detached ByteRange signature with institution X.509 cert
+    const padesResult = await CryptoSignatureService.signPdfWithPAdES(finalizedPdf.buffer, {
+      institutionId: inst.id,
+      institutionName: inst.name,
+      institutionCode: inst.code,
+      reason: `Official Academic Credential ${certNumber}`,
+    });
+
+    // 4. Persist final signed PDF bytes and compute exact SHA-256 over finalized signed file
+    const savedPdf = PdfStamperService.savePdfArtifact(id, padesResult.signedPdfBuffer);
+    const generatedPdfHash = savedPdf.sha256;
+
+    // 5. Sign Ed25519 detached issuer attestation binding canonical + original + generated hashes
+    const attestation = await CryptoSignatureService.signAttestation(inst.id, inst.name, inst.code, {
+      certificateId: id,
+      certificateNumber: certNumber,
+      institutionId: inst.id,
+      institutionCode: inst.code,
+      canonicalHash,
+      originalPdfHash,
+      generatedPdfHash,
+      issuedAt: issueDate,
+    });
+
+    const created = await CertificateRepository.updateCryptoArtifacts(id, {
+      pdfHash: generatedPdfHash,
+      generatedPdfHash,
+      originalPdfHash,
+      signature: attestation.signatureBase64,
+      attestationPayload: attestation.attestationJson,
+      signingKeyId: attestation.signingKeyId,
+      padesSigned: true,
+    });
+
+    // Notarize on EVM Smart Contract (strict/production mode MUST NOT swallow failures)
     try {
-      await blockchainService.issueCertificateOnChain(canonicalHash, ipfsRes.cid, created.id);
-    } catch (err: any) {
-      Logger.warn('[CertificateService] Blockchain notarization warning:', err?.message || err);
+      await getBlockchainService().issueCertificateOnChain(canonicalHash, ipfsRes.cid, created.id);
+    } catch (err: unknown) {
+      if (env.BLOCKCHAIN_STRICT) {
+        throw err;
+      }
+      Logger.warn('[CertificateService] Blockchain notarization warning (non-strict dev):', err instanceof Error ? err.message : String(err));
     }
 
     await AuditLogRepository.create({
@@ -152,11 +243,17 @@ export class CertificateService {
 
     const updated = await CertificateRepository.updateStatus(id, 'REVOKED', reason);
 
-    // Revoke on EVM Smart Contract (Ganache / Hardhat)
+    // Revoke all active QR verification tokens linked to this certificate
+    await QrTokenService.revokeTokensForCertificate(id, reason);
+
+    // Revoke on EVM Smart Contract (always pass cert id; strict mode fails loudly)
     try {
-      await blockchainService.revokeCertificateOnChain(cert.canonical_hash, reason);
-    } catch (err: any) {
-      Logger.warn('[CertificateService] Blockchain on-chain revocation warning:', err?.message || err);
+      await getBlockchainService().revokeCertificateOnChain(cert.canonical_hash, reason, id);
+    } catch (err: unknown) {
+      if (env.BLOCKCHAIN_STRICT) {
+        throw err;
+      }
+      Logger.warn('[CertificateService] Blockchain on-chain revocation warning (non-strict dev):', err instanceof Error ? err.message : String(err));
     }
 
     await AuditLogRepository.create({
@@ -170,5 +267,25 @@ export class CertificateService {
     });
 
     return updated;
+  }
+
+  /**
+   * Supersede an existing certificate with a newly issued replacement (preserves immutable history).
+   */
+  static async supersedeCertificate(
+    oldCertificateId: string,
+    replacementInput: CreateCertificateInput,
+    reason: string,
+    actorUserId?: string
+  ): Promise<{ superseded: CertificateRecord; replacement: CertificateRecord }> {
+    const oldCert = await this.getCertificateById(oldCertificateId);
+    const replacement = await this.createCertificate(replacementInput, actorUserId);
+    await CertificateRepository.markSuperseded(oldCert.id, replacement.id);
+    const superseded = await this.revokeCertificate(
+      oldCert.id,
+      `Superseded by ${replacement.certificate_number}: ${reason || 'Reissued credential'}`,
+      actorUserId
+    );
+    return { superseded, replacement };
   }
 }

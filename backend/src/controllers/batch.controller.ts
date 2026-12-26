@@ -10,7 +10,11 @@ export class BatchController {
    */
   static async processBatch(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      const institutionId = req.body.institutionId || req.user?.institutionId || 'inst-vuniv-001';
+      const isAdmin = req.user?.roleName === 'ADMIN' || req.user?.roleName === 'SUPER_ADMIN';
+      const institutionId = isAdmin ? (req.body.institutionId || req.user?.institutionId) : req.user?.institutionId;
+      if (!institutionId) {
+        throw new BadRequestError('Institution ID is required');
+      }
       const defaultProgram = req.body.programName || 'Computer Science & Engineering';
       const defaultDegree = req.body.degree || 'BACHELOR_OF_SCIENCE';
 

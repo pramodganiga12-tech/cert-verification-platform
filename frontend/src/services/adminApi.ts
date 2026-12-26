@@ -14,6 +14,8 @@ export interface CertificateRecordUI {
   canonical_hash: string;
   pdf_hash?: string | null;
   ipfs_cid: string | null;
+  template_id?: string | null;
+  template_config?: string | null;
   status: 'ISSUED' | 'REVOKED' | 'SUSPENDED';
   revocation_reason: string | null;
   revoked_at: string | null;
@@ -37,6 +39,41 @@ export interface InstitutionRecordUI {
   code: string;
   email: string;
   status: 'ACTIVE' | 'SUSPENDED' | 'PENDING';
+}
+
+export type CertificateTemplateIdUI =
+  | 'traditional_academic'
+  | 'modern_professional'
+  | 'institution_customizable'
+  | 'digital_credential';
+
+export interface TemplateCustomizationUI {
+  primaryColor?: string;
+  accentColor?: string;
+  backgroundTint?: string;
+  borderStyle?: 'double' | 'modern' | 'minimal';
+  headerTitle?: string;
+  subtitle?: string;
+  footerNote?: string;
+  primarySignatoryName?: string;
+  primarySignatoryTitle?: string;
+  secondarySignatoryName?: string;
+  secondarySignatoryTitle?: string;
+}
+
+export interface CertificateTemplateUI {
+  id: CertificateTemplateIdUI;
+  name: string;
+  category: string;
+  description: string;
+  supportsCustomization: boolean;
+  defaultPrimaryColor: string;
+  defaultAccentColor: string;
+  defaultBackgroundTint: string;
+  defaultBorderStyle: 'double' | 'modern' | 'minimal';
+  defaultHeaderTitle: string;
+  defaultSubtitle: string;
+  protectedFields: string[];
 }
 
 const DEFAULT_INSTITUTIONS: InstitutionRecordUI[] = [
@@ -118,6 +155,60 @@ export class AdminApiService {
   }
 
   /**
+   * List supported A4 landscape certificate templates
+   */
+  static async listTemplates(): Promise<CertificateTemplateUI[]> {
+    const res = await fetch(`${API_BASE_URL}/certificates/templates`);
+    const payload = await res.json();
+    if (!res.ok || !payload.success || !Array.isArray(payload.data)) {
+      throw new Error(payload.message || 'Failed to load certificate templates');
+    }
+    return payload.data;
+  }
+
+  /**
+   * Render live A4 landscape PDF preview using the exact backend PdfStamperService pipeline
+   */
+  static async previewTemplatePdf(
+    token: string,
+    input: {
+      templateId: CertificateTemplateIdUI;
+      templateConfig?: TemplateCustomizationUI;
+      institutionId: string;
+      studentId?: string;
+      studentName?: string;
+      studentIdentifier?: string;
+      programName: string;
+      degree: string;
+      grade?: string;
+      issueDate?: string;
+    }
+  ): Promise<{ blob: Blob; sha256: string | null }> {
+    const res = await fetch(`${API_BASE_URL}/certificates/preview-template`, {
+      method: 'POST',
+      headers: this.getHeaders(token),
+      body: JSON.stringify(input),
+    });
+
+    if (!res.ok) {
+      let msg = `Failed to render template preview (HTTP ${res.status})`;
+      try {
+        const errPayload = await res.json();
+        if (errPayload?.message) msg = errPayload.message;
+      } catch {
+        // Retain default HTTP message
+      }
+      throw new Error(msg);
+    }
+
+    const blob = await res.blob();
+    return {
+      blob,
+      sha256: res.headers.get('X-PDF-SHA256'),
+    };
+  }
+
+  /**
    * Create & issue new certificate
    */
   static async createCertificate(
@@ -133,6 +224,8 @@ export class AdminApiService {
       grade?: string;
       issueDate?: string;
       pdfHash?: string;
+      templateId?: CertificateTemplateIdUI;
+      templateConfig?: TemplateCustomizationUI;
     }
   ): Promise<CertificateRecordUI> {
     const data = await this.safeFetch(`${API_BASE_URL}/certificates`, {

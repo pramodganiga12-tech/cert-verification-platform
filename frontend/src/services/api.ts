@@ -50,6 +50,19 @@ export class VerificationApiService {
   }
 
   /**
+   * Verify by opaque CSPRNG QR Verification Token
+   */
+  static async verifyByToken(token: string): Promise<VerificationReport> {
+    const cleanToken = encodeURIComponent(token.trim());
+    const res = await fetch(`${API_BASE_URL}/verify/token/${cleanToken}`);
+    const payload: ApiResponse<VerificationReport> = await res.json();
+    if (!res.ok || !payload.success) {
+      throw new Error(payload.message || 'Verification token lookup failed');
+    }
+    return payload.data;
+  }
+
+  /**
    * Verify by QR Code content text
    */
   static async verifyByQR(qrData: string): Promise<VerificationReport> {
@@ -61,6 +74,24 @@ export class VerificationApiService {
     const payload: ApiResponse<VerificationReport> = await res.json();
     if (!res.ok || !payload.success) {
       throw new Error(payload.message || 'QR code verification failed');
+    }
+    return payload.data;
+  }
+
+  /**
+   * Verify by uploading a PNG QR code image (server-side multi-pass fallback)
+   */
+  static async verifyByQRImage(file: File): Promise<VerificationReport> {
+    const formData = new FormData();
+    formData.append('image', file);
+
+    const res = await fetch(`${API_BASE_URL}/verify/qr-image`, {
+      method: 'POST',
+      body: formData
+    });
+    const payload: ApiResponse<VerificationReport> = await res.json();
+    if (!res.ok || !payload.success) {
+      throw new Error(payload.message || 'QR image verification failed');
     }
     return payload.data;
   }

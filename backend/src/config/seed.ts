@@ -5,7 +5,7 @@ import { hashPassword } from '../utils/password.js';
 
 export async function runMigrationsAndSeeds(rawDb: SqlJsDatabase): Promise<void> {
   try {
-    const schemaPath = path.resolve(__dirname, '../../../../database/schema.sql');
+    const schemaPath = path.resolve(__dirname, '../../../database/schema.sql');
     if (fs.existsSync(schemaPath)) {
       const schemaSql = fs.readFileSync(schemaPath, 'utf8');
       rawDb.exec(schemaSql);
@@ -26,7 +26,7 @@ export async function runMigrationsAndSeeds(rawDb: SqlJsDatabase): Promise<void>
 
   // Ensure default institution exists
   const instCheck = rawDb.prepare("SELECT id FROM institutions WHERE code = 'VUNIV'").step();
-  let defaultInstId = 'inst-vuniv-001';
+  const defaultInstId = 'inst-vuniv-001';
   if (!instCheck) {
     rawDb.run(
       `INSERT INTO institutions (id, name, code, email, address, status) VALUES (?, ?, ?, ?, ?, ?)`,

@@ -16,6 +16,8 @@ out/
 database/*.sqlite
 database/*.sqlite-journal
 database/ipfs_storage/
+database/pdf_artifacts/
+database/original_pdfs/
 *.db
 uploads/
 ipfs-data/

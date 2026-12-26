@@ -89,7 +89,16 @@ CREATE TABLE IF NOT EXISTS certificates (
     issue_date TEXT NOT NULL,
     canonical_hash TEXT NOT NULL UNIQUE,
     pdf_hash TEXT,
+    original_pdf_hash TEXT,
+    generated_pdf_hash TEXT,
     ipfs_cid TEXT,
+    template_id TEXT NOT NULL DEFAULT 'traditional_academic',
+    template_config TEXT,
+    signature TEXT,
+    attestation_payload TEXT,
+    signing_key_id TEXT,
+    pades_signed INTEGER NOT NULL DEFAULT 0 CHECK(pades_signed IN (0, 1)),
+    superseded_by TEXT,
     status TEXT NOT NULL DEFAULT 'ISSUED' CHECK(status IN ('ISSUED', 'REVOKED', 'SUSPENDED')),
     revocation_reason TEXT,
     revoked_at TEXT,
@@ -203,9 +212,76 @@ CREATE TABLE IF NOT EXISTS system_settings (
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- 16. QR_VERIFICATION_TOKENS
+CREATE TABLE IF NOT EXISTS qr_verification_tokens (
+    id TEXT PRIMARY KEY,
+    token TEXT NOT NULL UNIQUE,
+    certificate_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE', 'REVOKED')),
+    revocation_reason TEXT,
+    revoked_at TEXT,
+    expires_at TEXT,
+    last_verified_at TEXT,
+    scan_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (certificate_id) REFERENCES certificates(id) ON DELETE CASCADE
+);
+
+-- 17. INSTITUTION_KEYS (Asymmetric signing keys; private keys encrypted at rest via AES-256-GCM)
+CREATE TABLE IF NOT EXISTS institution_keys (
+    id TEXT PRIMARY KEY,
+    institution_id TEXT NOT NULL,
+    key_id TEXT NOT NULL UNIQUE,
+    algorithm TEXT NOT NULL DEFAULT 'ED25519',
+    public_key_pem TEXT NOT NULL,
+    encrypted_private_key TEXT NOT NULL,
+    signing_cert_pem TEXT,
+    encrypted_rsa_private_key TEXT,
+    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE', 'ROTATED', 'REVOKED')),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (institution_id) REFERENCES institutions(id) ON DELETE CASCADE
+);
+
+-- 18. DOCUMENT_REGISTRATIONS (Staged institutional PDF registrations requiring manual confirmation)
+CREATE TABLE IF NOT EXISTS document_registrations (
+    id TEXT PRIMARY KEY,
+    institution_id TEXT NOT NULL,
+    uploaded_by_user_id TEXT,
+    original_filename TEXT NOT NULL,
+    original_size_bytes INTEGER NOT NULL,
+    original_pdf_hash TEXT NOT NULL,
+    original_storage_path TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING_REVIEW' CHECK(status IN ('PENDING_REVIEW', 'REGISTERED', 'REJECTED')),
+    extracted_metadata_json TEXT,
+    qr_detected INTEGER NOT NULL DEFAULT 0 CHECK(qr_detected IN (0, 1)),
+    detected_qr_payload TEXT,
+    existing_signature_json TEXT,
+    ocr_used INTEGER NOT NULL DEFAULT 0 CHECK(ocr_used IN (0, 1)),
+    ocr_status TEXT NOT NULL DEFAULT 'NOT_NEEDED',
+    is_duplicate INTEGER NOT NULL DEFAULT 0 CHECK(is_duplicate IN (0, 1)),
+    duplicate_of_certificate_id TEXT,
+    duplicate_of_registration_id TEXT,
+    certificate_id TEXT,
+    stamped_copy_hash TEXT,
+    stamped_storage_path TEXT,
+    reviewer_user_id TEXT,
+    reviewed_at TEXT,
+    rejection_reason TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (institution_id) REFERENCES institutions(id) ON DELETE CASCADE,
+    FOREIGN KEY (certificate_id) REFERENCES certificates(id) ON DELETE SET NULL
+);
+
 -- ============================================================================
 -- INDEXES FOR HIGH-PERFORMANCE QUERYING
 -- ============================================================================
+CREATE UNIQUE INDEX IF NOT EXISTS idx_qr_tokens_token ON qr_verification_tokens(token);
+CREATE INDEX IF NOT EXISTS idx_qr_tokens_cert_id ON qr_verification_tokens(certificate_id);
+CREATE INDEX IF NOT EXISTS idx_institution_keys_inst ON institution_keys(institution_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_institution_keys_key_id ON institution_keys(key_id);
+CREATE INDEX IF NOT EXISTS idx_doc_reg_inst ON document_registrations(institution_id);
+CREATE INDEX IF NOT EXISTS idx_doc_reg_orig_hash ON document_registrations(original_pdf_hash);
 CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
 CREATE INDEX IF NOT EXISTS idx_users_role_id ON users(role_id);
 CREATE INDEX IF NOT EXISTS idx_users_institution_id ON users(institution_id);

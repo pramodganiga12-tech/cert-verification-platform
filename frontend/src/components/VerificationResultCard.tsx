@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import QRCode from 'qrcode';
 import { ShieldCheck, AlertOctagon, XCircle, AlertTriangle, HelpCircle, Copy, Check, ExternalLink, RefreshCw, Calendar, User, GraduationCap, Building2, Cpu, Globe, QrCode, FileCheck, Key } from 'lucide-react';
 import { VerificationReport, FinalVerificationStatus } from '../types/verification';
 
@@ -12,6 +13,40 @@ export const VerificationResultCard: React.FC<VerificationResultCardProps> = ({ 
   const [showHashPromptModal, setShowHashPromptModal] = useState<boolean>(false);
   const [promptHashInput, setPromptHashInput] = useState<string>('');
   const [hashPromptError, setHashPromptError] = useState<string | null>(null);
+  const [qrCodeDataUrl, setQrCodeDataUrl] = useState<string>('');
+
+  const verificationUrl =
+    report.verificationUrl ||
+    (report.qrToken
+      ? `${window.location.origin}/verify?token=${encodeURIComponent(report.qrToken)}`
+      : report.certificateNumber
+      ? `${window.location.origin}/verify?id=${encodeURIComponent(report.certificateNumber)}`
+      : report.canonicalHash
+      ? `${window.location.origin}/verify?hash=${encodeURIComponent(report.canonicalHash)}`
+      : '');
+
+  useEffect(() => {
+    let active = true;
+    if (!verificationUrl) {
+      setQrCodeDataUrl('');
+      return;
+    }
+    QRCode.toDataURL(verificationUrl, {
+      width: 240,
+      margin: 2,
+      errorCorrectionLevel: 'H',
+      color: { dark: '#0f172a', light: '#ffffff' },
+    })
+      .then((url) => {
+        if (active) setQrCodeDataUrl(url);
+      })
+      .catch(() => {
+        if (active) setQrCodeDataUrl('');
+      });
+    return () => {
+      active = false;
+    };
+  }, [verificationUrl]);
 
   const copyToClipboard = (textToCopy?: string) => {
     const text = textToCopy || `Certificate Verification Report:
@@ -84,11 +119,6 @@ Verified At: ${report.verifiedAt}`;
 
   const statusConfig = getStatusBadge(report.finalStatus);
   const StatusIcon = statusConfig.icon;
-
-  const verificationUrl = report.canonicalHash ? `http://localhost:3000/?hash=${report.canonicalHash}` : '';
-  const qrCodeDataUrl = report.canonicalHash
-    ? `https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encodeURIComponent(verificationUrl)}&color=38bdf8&bgcolor=0f172a`
-    : '';
 
   return (
     <div className="w-full max-w-4xl mx-auto space-y-6 font-sans">
@@ -291,13 +321,13 @@ Verified At: ${report.verifiedAt}`;
               <span>Generated QR Code</span>
             </div>
 
-            {report.canonicalHash ? (
+            {qrCodeDataUrl ? (
               <div className="p-2 bg-white rounded-xl shadow-lg border border-glass">
                 <img src={qrCodeDataUrl} alt="Certificate Verification QR Code" className="w-32 h-32" />
               </div>
             ) : (
               <div className="w-32 h-32 bg-glass-input rounded-xl flex items-center justify-center text-slate-500 text-xs font-mono">
-                No Hash Available
+                No QR Available
               </div>
             )}
 
@@ -329,7 +359,7 @@ Verified At: ${report.verifiedAt}`;
                   return;
                 }
                 setShowHashPromptModal(false);
-                window.location.href = `/?hash=${promptHashInput.trim()}`;
+                window.location.href = `/verify?hash=${encodeURIComponent(promptHashInput.trim())}`;
               }}
               className="space-y-4"
             >

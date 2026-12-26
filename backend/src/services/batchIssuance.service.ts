@@ -1,7 +1,9 @@
 import admZip from 'adm-zip';
 import { PdfParserService, PdfAnalysisResult } from './pdfParser.service.js';
 import { PdfStamperService } from './pdfStamper.service.js';
+import { QrTokenService } from './qrToken.service.js';
 import { CertificateService } from './certificate.service.js';
+import { CertificateRepository } from '../repositories/CertificateRepository.js';
 import { InstitutionRepository } from '../repositories/InstitutionRepository.js';
 import { BadRequestError, NotFoundError } from '../errors/AppError.js';
 
@@ -94,8 +96,9 @@ export class BatchIssuanceService {
           actorUserId
         );
 
-        // Step 7: Stamp QR Code & Fingerprint on PDF (pdf-lib)
-        await PdfStamperService.stampQrCodeOntoPdf({
+        // Step 7: Stamp QR Code (opaque verification token URL) & Fingerprint on PDF (pdf-lib) and persist finalized artifact
+        const qrToken = await QrTokenService.getOrIssueTokenForCertificate(createdCert.id);
+        const stampedPdf = await PdfStamperService.stampQrCodeOntoPdf({
           pdfBuffer,
           certificateNumber: createdCert.certificate_number,
           canonicalHash: createdCert.canonical_hash,
@@ -103,8 +106,12 @@ export class BatchIssuanceService {
           programName,
           degree: defaultDegree,
           institutionName: inst.name,
+          institutionCode: inst.code,
           issueDate: createdCert.issue_date,
+          verificationUrl: qrToken.verificationUrl,
         });
+        const savedArtifact = PdfStamperService.savePdfArtifact(createdCert.id, stampedPdf);
+        await CertificateRepository.updatePdfHash(createdCert.id, savedArtifact.sha256);
 
         results.push({
           fileName,

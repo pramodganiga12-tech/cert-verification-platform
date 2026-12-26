@@ -23,14 +23,13 @@ describe('Certificate Verification Engine API Integration Unit Tests', () => {
     process.env.NODE_ENV = 'test';
     await getDb();
 
-    const authRes = await AuthService.login('admin@platform.local', 'Admin@123456');
+    await AuthService.login('admin@platform.local', 'Admin@123456');
 
 
     const inst = await InstitutionService.createInstitution({
       name: `Verification University ${Date.now()}`,
       code: `VUNIV-${Date.now()}`,
       email: `contact@vuniv-${Date.now()}.edu`,
-      phone: '+1-555-0199',
       address: '100 Verification Way'
     });
     institutionId = inst.id;
@@ -41,7 +40,7 @@ describe('Certificate Verification Engine API Integration Unit Tests', () => {
       firstName: 'Alice',
       lastName: 'Verifier',
       email: `alice.${Date.now()}@vuniv.edu`,
-      dateOfBirth: '2001-05-15'
+      dob: '2001-05-15'
     });
     studentId = student.id;
 

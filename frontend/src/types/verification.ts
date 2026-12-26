@@ -34,6 +34,11 @@ export interface VerificationReport {
   canonicalHash: string | null;
   ipfsCid: string | null;
   onChainTxHash: string | null;
+  qrToken?: string | null;
+  verificationUrl?: string | null;
+  pdfIntegrityMatch?: boolean | null;
+  signatureValid?: boolean | null;
+  padesValid?: boolean | null;
   issuerDetails: IssuerDetails | null;
   studentDetails: StudentDetails | null;
   revocationDetails: RevocationDetails | null;

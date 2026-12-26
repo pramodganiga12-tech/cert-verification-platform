@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Search, Hash, FileCode, UploadCloud, QrCode, ArrowRight, Loader2, Sparkles, FileCheck } from 'lucide-react';
 import { VerificationReport } from '../types/verification';
 import { VerificationApiService } from '../services/api';
+import { QrScannerPanel } from './QrScannerPanel';
 
 interface VerificationInputCardProps {
   onVerificationStart: () => void;
@@ -267,37 +268,34 @@ export const VerificationInputCard: React.FC<VerificationInputCardProps> = ({
         )}
 
         {activeTab === 'qr' && (
-          <div className="space-y-2">
-            <label className="block text-xs font-medium text-slate-300">
-              QR Code String or Scanned Payload
-            </label>
-            <textarea
-              rows={4}
-              value={inputValue}
-              onChange={(e) => setInputValue(e.target.value)}
-              placeholder="Paste raw QR code text or JSON payload here..."
-              className="w-full bg-glass-input border border-glass focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500 rounded-xl p-4 text-xs text-slate-200 placeholder-slate-500 font-mono transition-all"
-            />
-          </div>
+          <QrScannerPanel
+            compact
+            isLoading={isLoading}
+            onVerificationStart={onVerificationStart}
+            onVerificationComplete={onVerificationComplete}
+            onError={onError}
+          />
         )}
 
-        <button
-          type="submit"
-          disabled={isLoading}
-          className="w-full py-4 px-6 btn-futuristic rounded-xl shadow-lg transition-all duration-200 flex items-center justify-center space-x-2 disabled:opacity-50 disabled:cursor-not-allowed"
-        >
-          {isLoading ? (
-            <>
-              <Loader2 className="w-5 h-5 animate-spin" />
-              <span>Running 12-Step Cryptographic Verification Pipeline...</span>
-            </>
-          ) : (
-            <>
-              <span>Execute Verification Check</span>
-              <ArrowRight className="w-5 h-5" />
-            </>
-          )}
-        </button>
+        {activeTab !== 'qr' && (
+          <button
+            type="submit"
+            disabled={isLoading}
+            className="w-full py-4 px-6 btn-futuristic rounded-xl shadow-lg transition-all duration-200 flex items-center justify-center space-x-2 disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {isLoading ? (
+              <>
+                <Loader2 className="w-5 h-5 animate-spin" />
+                <span>Running 12-Step Cryptographic Verification Pipeline...</span>
+              </>
+            ) : (
+              <>
+                <span>Execute Verification Check</span>
+                <ArrowRight className="w-5 h-5" />
+              </>
+            )}
+          </button>
+        )}
       </form>
     </div>
   );

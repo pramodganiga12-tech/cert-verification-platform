@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { VerificationService } from '../services/VerificationService.js';
+import { QrTokenService } from '../services/qrToken.service.js';
 import { ApiResponse } from '../utils/apiResponse.js';
 import { AppError } from '../errors/AppError.js';
 
@@ -39,6 +40,49 @@ export class VerificationController {
       });
 
       ApiResponse.success(res, report, 'QR code verification complete');
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  public static async verifyByQRImage(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const buffer = req.file?.buffer;
+      if (!buffer || buffer.length === 0) {
+        throw new AppError('QR code image file parameter (image) is required', 400, 'BAD_REQUEST');
+      }
+
+      const decoded = QrTokenService.decodeQrFromPngBuffer(buffer);
+      if (!decoded) {
+        throw new AppError('No readable QR code could be detected in the uploaded image', 422, 'QR_NOT_FOUND');
+      }
+
+      const report = await verificationService.verifyByQR(decoded, {
+        ipAddress: req.ip,
+        userAgent: req.headers['user-agent'],
+        verifiedByUserId: (req as any).user?.id
+      });
+
+      ApiResponse.success(res, report, 'QR image verification complete');
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  public static async verifyByToken(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { token } = req.params;
+      if (!token || typeof token !== 'string') {
+        throw new AppError('Verification token parameter is required', 400, 'BAD_REQUEST');
+      }
+
+      const report = await verificationService.verifyByToken(token, {
+        ipAddress: req.ip,
+        userAgent: req.headers['user-agent'],
+        verifiedByUserId: (req as any).user?.id
+      });
+
+      ApiResponse.success(res, report, 'Verification token lookup complete');
     } catch (error) {
       next(error);
     }

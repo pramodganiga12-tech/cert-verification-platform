@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { DashboardLayout } from '../components/DashboardLayout';
-import { Search, PlusCircle, RefreshCw, XCircle, Award, Globe, ExternalLink, ShieldAlert, CheckCircle2, Archive, Download } from 'lucide-react';
+import { Search, PlusCircle, RefreshCw, XCircle, Award, Globe, ExternalLink, ShieldAlert, CheckCircle2, Archive, Download, Eye, FileUp } from 'lucide-react';
 import { AdminApiService, CertificateRecordUI } from '../services/adminApi';
 import { useAuth } from '../context/AuthContext';
 import { IssueCertificateModal } from '../components/IssueCertificateModal';
 import { MassIssuanceModal } from '../components/MassIssuanceModal';
+import { CertificatePdfModal } from '../components/CertificatePdfModal';
+import { PdfRegistrationModal } from '../components/PdfRegistrationModal';
 
 export const CertificateRegistryPage: React.FC = () => {
   const { token } = useAuth();
@@ -14,6 +16,8 @@ export const CertificateRegistryPage: React.FC = () => {
   const [loading, setLoading] = useState<boolean>(true);
   const [isIssueModalOpen, setIsIssueModalOpen] = useState<boolean>(false);
   const [isMassIssuanceOpen, setIsMassIssuanceOpen] = useState<boolean>(false);
+  const [isRegisterPdfOpen, setIsRegisterPdfOpen] = useState<boolean>(false);
+  const [previewCert, setPreviewCert] = useState<CertificateRecordUI | null>(null);
 
   // Revocation modal state
   const [selectedRevokeCert, setSelectedRevokeCert] = useState<CertificateRecordUI | null>(null);
@@ -77,7 +81,15 @@ export const CertificateRegistryPage: React.FC = () => {
             <p className="text-xs text-slate-400">Shree Devi Institute of Technology • Phase 1 Mass Issuance, SHA-256, IPFS & EVM Ledger.</p>
           </div>
 
-          <div className="flex items-center space-x-3 shrink-0">
+          <div className="flex items-center flex-wrap gap-2.5 shrink-0">
+            <button
+              onClick={() => setIsRegisterPdfOpen(true)}
+              className="px-4 py-2.5 btn-glass text-slate-200 text-xs font-semibold rounded-xl flex items-center space-x-2 transition-all"
+            >
+              <FileUp className="w-4 h-4 text-emerald-400" />
+              <span>Register Existing PDF</span>
+            </button>
+
             <button
               onClick={() => setIsMassIssuanceOpen(true)}
               className="px-4 py-2.5 btn-glass text-slate-200 text-xs font-semibold rounded-xl flex items-center space-x-2 transition-all"
@@ -200,6 +212,16 @@ export const CertificateRegistryPage: React.FC = () => {
                       </td>
 
                       <td className="py-3.5 px-4 text-right space-x-2 font-sans">
+                        <button
+                          type="button"
+                          onClick={() => setPreviewCert(cert)}
+                          className="px-2.5 py-1 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 text-[11px] font-semibold rounded-lg border border-cyan-500/20 transition-all inline-flex items-center space-x-1"
+                          title="Preview Exact Finalized PDF"
+                        >
+                          <Eye className="w-3 h-3" />
+                          <span>Preview</span>
+                        </button>
+
                         <a
                           href={`/api/certificates/${cert.id}/download-pdf`}
                           target="_blank"
@@ -299,6 +321,20 @@ export const CertificateRegistryPage: React.FC = () => {
           isOpen={isMassIssuanceOpen}
           onClose={() => setIsMassIssuanceOpen(false)}
           onSuccess={fetchCertificates}
+        />
+
+        {/* Institutional Existing PDF Registration Modal */}
+        <PdfRegistrationModal
+          isOpen={isRegisterPdfOpen}
+          onClose={() => setIsRegisterPdfOpen(false)}
+          onSuccess={fetchCertificates}
+        />
+
+        {/* Exact Finalized PDF Preview Modal */}
+        <CertificatePdfModal
+          certificate={previewCert}
+          isOpen={!!previewCert}
+          onClose={() => setPreviewCert(null)}
         />
       </div>
     </DashboardLayout>

@@ -18,12 +18,24 @@ export const PublicVerificationPage: React.FC = () => {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    // Detect ?hash= or ?id= query param from URL (e.g. from scanned QR code)
+    // Detect ?token= (preferred opaque QR token), ?hash=, or ?id= query param from URL
     const urlParams = new URLSearchParams(window.location.search);
+    const tokenParam = urlParams.get('token');
     const hashParam = urlParams.get('hash');
     const idParam = urlParams.get('id');
 
-    if (hashParam) {
+    if (tokenParam) {
+      setIsLoading(true);
+      VerificationApiService.verifyByToken(tokenParam)
+        .then((rep) => {
+          setReport(rep);
+          setIsLoading(false);
+        })
+        .catch((err) => {
+          setErrorMsg(err.message || 'Failed to verify QR token from URL');
+          setIsLoading(false);
+        });
+    } else if (hashParam) {
       setIsLoading(true);
       VerificationApiService.verifyByHash(hashParam)
         .then((rep) => {

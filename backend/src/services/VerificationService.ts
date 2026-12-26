@@ -1,12 +1,15 @@
 import crypto from 'crypto';
-import { v4 as uuidv4 } from 'uuid';
 import { CertificateRepository, CertificateRecord } from '../repositories/CertificateRepository.js';
 import { InstitutionRepository } from '../repositories/InstitutionRepository.js';
+import { InstitutionKeyRepository } from '../repositories/InstitutionKeyRepository.js';
 import { StudentRepository } from '../repositories/StudentRepository.js';
 import { VerificationLogRepository } from '../repositories/VerificationLogRepository.js';
+import { QrTokenRepository } from '../repositories/QrTokenRepository.js';
 import { IpfsService } from './ipfs.service.js';
 import { BlockchainService } from './BlockchainService.js';
 import { CertificateHashService } from './certificateHash.service.js';
+import { QrTokenService } from './qrToken.service.js';
+import { CryptoSignatureService } from './cryptoSignature.service.js';
 import { canonicalizeJSON } from '../utils/canonicalize.js';
 import { PdfParserService } from './pdfParser.service.js';
 import { PDFDocument } from 'pdf-lib';
@@ -30,6 +33,11 @@ export interface VerificationReport {
   canonicalHash: string | null;
   ipfsCid: string | null;
   onChainTxHash: string | null;
+  qrToken?: string | null;
+  verificationUrl?: string | null;
+  pdfIntegrityMatch?: boolean | null;
+  signatureValid?: boolean | null;
+  padesValid?: boolean | null;
   issuerDetails: {
     institutionName?: string;
     institutionCode?: string;
@@ -61,7 +69,7 @@ export class VerificationService {
 
   constructor() {
     this.ipfsService = new IpfsService();
-    this.blockchainService = new BlockchainService();
+    this.blockchainService = BlockchainService.getInstance();
   }
 
   /**
@@ -120,124 +128,373 @@ export class VerificationService {
   }
 
   /**
-   * Main verification entrypoint by QR Code content
+   * Primary verification entrypoint by cryptographically random opaque QR token.
    */
-  public async verifyByQR(qrContent: string, context?: RequestContext): Promise<VerificationReport> {
-    const trimmed = qrContent.trim();
-    
-    // Check if QR content is JSON string
-    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        return this.verifyByJSON(parsed, context);
-      } catch {
-        // Fall back to identifier query
-      }
+  public async verifyByToken(token: string, context?: RequestContext): Promise<VerificationReport> {
+    const verificationId = crypto.randomUUID();
+    const cleanToken = (token || '').trim();
+    const steps: VerificationStep[] = [];
+
+    if (!QrTokenService.isValidTokenFormat(cleanToken)) {
+      steps.push({
+        stepName: '0. QR_TOKEN_VALIDATION',
+        status: 'FAILED',
+        description: 'Malformed or invalid verification token format.',
+        timestamp: new Date().toISOString(),
+      });
+      return this.finalizeReport(
+        verificationId,
+        'NOT_FOUND',
+        false,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        'Invalid QR verification token format. The token could not be recognized.',
+        steps,
+        'QR_CODE',
+        context
+      );
     }
 
-    // Check if QR is direct hash or ID/Number
-    if (trimmed.length === 64 && /^[a-fA-F0-9]+$/.test(trimmed)) {
-      return this.verifyByHash(trimmed, context);
+    const tokenRecord = await QrTokenRepository.findByToken(cleanToken);
+    if (!tokenRecord) {
+      steps.push({
+        stepName: '0. QR_TOKEN_LOOKUP',
+        status: 'FAILED',
+        description: 'Verification token is not registered in the platform database.',
+        timestamp: new Date().toISOString(),
+      });
+      return this.finalizeReport(
+        verificationId,
+        'NOT_FOUND',
+        false,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        'No certificate is associated with this QR verification token.',
+        steps,
+        'QR_CODE',
+        context
+      );
     }
 
-    return this.verifyByCertificateId(trimmed, context);
+    await QrTokenRepository.recordScan(cleanToken);
+    const cert = await CertificateRepository.findById(tokenRecord.certificate_id);
+
+    if (tokenRecord.status === 'REVOKED') {
+      steps.push({
+        stepName: '0. QR_TOKEN_STATUS',
+        status: 'FAILED',
+        description: `QR verification token was revoked. Reason: "${tokenRecord.revocation_reason || 'Administrative revocation'}".`,
+        timestamp: new Date().toISOString(),
+      });
+      return this.finalizeReport(
+        verificationId,
+        'REVOKED',
+        false,
+        cert?.id || tokenRecord.certificate_id,
+        cert?.certificate_number || null,
+        cert?.canonical_hash || null,
+        cert?.ipfs_cid || null,
+        null,
+        null,
+        null,
+        `This QR verification token has been REVOKED. Reason: "${tokenRecord.revocation_reason || 'Administrative revocation'}".`,
+        steps,
+        'QR_CODE',
+        context,
+        {
+          isRevoked: true,
+          reason: tokenRecord.revocation_reason || 'QR token revoked',
+          revokedAt: tokenRecord.revoked_at || undefined,
+        },
+        cleanToken,
+        QrTokenService.buildVerificationUrl(cleanToken)
+      );
+    }
+
+    if (tokenRecord.expires_at && new Date(tokenRecord.expires_at).getTime() < Date.now()) {
+      steps.push({
+        stepName: '0. QR_TOKEN_EXPIRY',
+        status: 'FAILED',
+        description: `QR verification token expired on ${tokenRecord.expires_at}.`,
+        timestamp: new Date().toISOString(),
+      });
+      return this.finalizeReport(
+        verificationId,
+        'EXPIRED',
+        false,
+        cert?.id || tokenRecord.certificate_id,
+        cert?.certificate_number || null,
+        cert?.canonical_hash || null,
+        cert?.ipfs_cid || null,
+        null,
+        null,
+        null,
+        `This QR verification token expired on ${tokenRecord.expires_at}.`,
+        steps,
+        'QR_CODE',
+        context,
+        null,
+        cleanToken,
+        QrTokenService.buildVerificationUrl(cleanToken)
+      );
+    }
+
+    return this.runVerificationPipeline(
+      {
+        searchIdentifier: cleanToken,
+        canonicalHash: cert?.canonical_hash,
+        dbCert: cert,
+        qrToken: cleanToken,
+        verificationUrl: QrTokenService.buildVerificationUrl(cleanToken),
+      },
+      'QR_CODE',
+      context
+    );
   }
 
   /**
-   * Main verification entrypoint by PDF file buffer (Page 10 & 13 of PDF Presentation)
+   * Main verification entrypoint by QR Code content (URL with domain validation, token, hash, ID, or JSON)
+   */
+  public async verifyByQR(qrContent: string, context?: RequestContext): Promise<VerificationReport> {
+    const parsed = QrTokenService.parseQrPayload(qrContent);
+
+    if (parsed.kind === 'UNTRUSTED_DOMAIN') {
+      const verificationId = crypto.randomUUID();
+      const steps: VerificationStep[] = [
+        {
+          stepName: '0. QR_DOMAIN_VALIDATION',
+          status: 'FAILED',
+          description: `Rejected untrusted QR verification origin: ${parsed.origin}`,
+          timestamp: new Date().toISOString(),
+        },
+      ];
+      return this.finalizeReport(
+        verificationId,
+        'SUSPICIOUS',
+        false,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        `SECURITY WARNING: QR code points to an untrusted domain (${parsed.origin}) instead of an authorized CertTrust verification origin.`,
+        steps,
+        'QR_CODE',
+        context
+      );
+    }
+
+    if (parsed.kind === 'INVALID') {
+      const verificationId = crypto.randomUUID();
+      const steps: VerificationStep[] = [
+        {
+          stepName: '0. QR_PAYLOAD_VALIDATION',
+          status: 'FAILED',
+          description: parsed.reason,
+          timestamp: new Date().toISOString(),
+        },
+      ];
+      return this.finalizeReport(
+        verificationId,
+        'NOT_FOUND',
+        false,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        parsed.reason,
+        steps,
+        'QR_CODE',
+        context
+      );
+    }
+
+    if (parsed.kind === 'TOKEN') {
+      return this.verifyByToken(parsed.token, context);
+    }
+    if (parsed.kind === 'HASH') {
+      return this.verifyByHash(parsed.hash, context);
+    }
+    if (parsed.kind === 'JSON') {
+      return this.verifyByJSON(parsed.data, context);
+    }
+    return this.verifyByCertificateId(parsed.certificateNumber, context);
+  }
+
+  /**
+   * Main verification entrypoint by PDF file buffer.
+   * A readable QR code alone NEVER proves PDF authenticity — PDF bytes must match registered pdf_hash.
    */
   public async verifyByPDFBuffer(buffer: Buffer, context?: RequestContext): Promise<VerificationReport> {
     const fileHash = crypto.createHash('sha256').update(buffer).digest('hex').toLowerCase();
 
-    // Try finding certificate by PDF document hash directly
+    // 1. Exact byte-level match against registered PDF hash
     let cert = await CertificateRepository.findByPdfHash(fileHash);
+    let exactPdfByteMatch = Boolean(cert);
+    let matchedViaQrToken: string | null = null;
 
     if (!cert) {
-      // 1. Try reading standard PDF metadata (Subject = canonicalHash, Title/Keywords = certNumber)
-      try {
-        const pdfDoc = await PDFDocument.load(buffer, { ignoreEncryption: true });
-        const subject = pdfDoc.getSubject();
-        if (subject && subject.length === 64 && /^[a-fA-F0-9]+$/.test(subject)) {
-          cert = await CertificateRepository.findByCanonicalHash(subject);
+      // 2. Attempt to decode embedded QR code from rendered PDF page
+      const decodedQr = await QrTokenService.decodeQrFromPdfBuffer(buffer);
+      if (decodedQr) {
+        const parsedQr = QrTokenService.parseQrPayload(decodedQr);
+        if (parsedQr.kind === 'UNTRUSTED_DOMAIN') {
+          return this.finalizeReport(
+            crypto.randomUUID(),
+            'SUSPICIOUS',
+            false,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            `SECURITY WARNING: Embedded PDF QR code points to an untrusted domain (${parsedQr.origin}).`,
+            [
+              {
+                stepName: '0. PDF_QR_DOMAIN_VALIDATION',
+                status: 'FAILED',
+                description: `Untrusted QR origin in uploaded PDF: ${parsedQr.origin}`,
+                timestamp: new Date().toISOString(),
+              },
+            ],
+            'FILE_UPLOAD',
+            context,
+            null,
+            null,
+            null,
+            false
+          );
         }
-        if (!cert) {
-          const title = pdfDoc.getTitle();
-          if (title) {
-            const certNumMatch = title.match(/(CERT-[A-Z0-9]+-[A-Z0-9]+)/);
-            if (certNumMatch && certNumMatch[1]) {
-              cert = await CertificateRepository.findByNumber(certNumMatch[1]);
-            }
+        if (parsedQr.kind === 'TOKEN') {
+          matchedViaQrToken = parsedQr.token;
+          const tokenRec = await QrTokenRepository.findByToken(parsedQr.token);
+          if (tokenRec) {
+            cert = await CertificateRepository.findById(tokenRec.certificate_id);
           }
+        } else if (parsedQr.kind === 'HASH') {
+          cert = await CertificateRepository.findByCanonicalHash(parsedQr.hash);
+        } else if (parsedQr.kind === 'CERT_NUMBER') {
+          cert = await CertificateRepository.findByNumber(parsedQr.certificateNumber);
         }
-        if (!cert) {
-          const keywords = pdfDoc.getKeywords();
-          if (keywords) {
-            const tokens = keywords.split(/\s*[,; ]\s*/);
-            for (const token of tokens) {
-              if (token.length === 64 && /^[a-fA-F0-9]+$/.test(token)) {
-                cert = await CertificateRepository.findByCanonicalHash(token);
-                if (cert) break;
-              } else if (token.startsWith('CERT-')) {
-                cert = await CertificateRepository.findByNumber(token);
-                if (cert) break;
-              }
-            }
-          }
-        }
-      } catch {
-        // Fallback to text parsing
       }
 
-      // 2. Try parsing plain text via PdfParserService
+      // 3. Fallback: PDF metadata inspection
       if (!cert) {
         try {
-          const analysis = await PdfParserService.analyzePdfBuffer(buffer);
-          if (analysis.extractedText) {
-            const hashMatch = analysis.extractedText.match(/([a-fA-F0-9]{64})/);
-            if (hashMatch && hashMatch[1]) {
-              cert = await CertificateRepository.findByCanonicalHash(hashMatch[1]);
+          const pdfDoc = await PDFDocument.load(buffer, { ignoreEncryption: true });
+          const subject = pdfDoc.getSubject();
+          if (subject && /^[a-fA-F0-9]{64}$/.test(subject.trim())) {
+            cert = await CertificateRepository.findByCanonicalHash(subject.trim());
+          }
+          if (!cert) {
+            const title = pdfDoc.getTitle();
+            const match = title?.match(/(CERT-\d{4}-[A-Z0-9]+-[A-F0-9]+)/i);
+            if (match?.[1]) {
+              cert = await CertificateRepository.findByNumber(match[1]);
             }
-            if (!cert) {
-              const certNumMatch = analysis.extractedText.match(/(CERT-[A-Z0-9]+-[A-Z0-9]+)/);
-              if (certNumMatch && certNumMatch[1]) {
-                cert = await CertificateRepository.findByNumber(certNumMatch[1]);
+          }
+          if (!cert) {
+            const keywords = pdfDoc.getKeywords();
+            if (keywords) {
+              for (const token of keywords.split(/\s*[,; ]\s*/)) {
+                if (/^[a-fA-F0-9]{64}$/.test(token)) {
+                  cert = await CertificateRepository.findByCanonicalHash(token);
+                  if (cert) break;
+                } else if (/^CERT-\d{4}-[A-Z0-9]+-[A-F0-9]+$/i.test(token)) {
+                  cert = await CertificateRepository.findByNumber(token);
+                  if (cert) break;
+                }
               }
             }
           }
         } catch {
-          // Fallback
+          // Ignore malformed metadata
         }
       }
 
-      // 3. Raw buffer substring scan fallback
+      // 4. Fallback: plain text scan
       if (!cert) {
-        const textContent = buffer.toString('utf-8');
-        const hashMatch = textContent.match(/([a-fA-F0-9]{64})/);
-        if (hashMatch && hashMatch[1]) {
-          cert = await CertificateRepository.findByCanonicalHash(hashMatch[1]);
-        }
-        if (!cert) {
-          const certNumMatch = textContent.match(/(CERT-[A-Z0-9]+-[A-Z0-9]+)/);
-          if (certNumMatch && certNumMatch[1]) {
-            cert = await CertificateRepository.findByNumber(certNumMatch[1]);
+        try {
+          const analysis = await PdfParserService.analyzePdfBuffer(buffer);
+          const source = analysis.extractedText || buffer.toString('utf-8');
+          const hashMatch = source.match(/([a-fA-F0-9]{64})/);
+          if (hashMatch?.[1]) {
+            cert = await CertificateRepository.findByCanonicalHash(hashMatch[1]);
           }
+          if (!cert) {
+            const certNumMatch = source.match(/(CERT-\d{4}-[A-Z0-9]+-[A-F0-9]+)/i);
+            if (certNumMatch?.[1]) {
+              cert = await CertificateRepository.findByNumber(certNumMatch[1]);
+            }
+          }
+        } catch {
+          // Fallback ignored
         }
       }
     }
 
+    // Re-evaluate exact PDF byte match when a cert was found via QR/metadata/text
+    if (cert && !exactPdfByteMatch && cert.pdf_hash) {
+      exactPdfByteMatch = cert.pdf_hash.toLowerCase() === fileHash;
+    }
+
+    const hasRegisteredPdfHash = Boolean(cert?.pdf_hash);
+    const pdfByteTampered = Boolean(cert && hasRegisteredPdfHash && !exactPdfByteMatch);
+
     const targetHash = cert ? cert.canonical_hash : fileHash;
-    return this.runVerificationPipeline({ canonicalHash: targetHash, searchIdentifier: fileHash, dbCert: cert }, 'FILE_UPLOAD', context);
+    return this.runVerificationPipeline(
+      {
+        canonicalHash: targetHash,
+        searchIdentifier: fileHash,
+        dbCert: cert,
+        qrToken: matchedViaQrToken,
+        pdfByteMatch: cert ? (hasRegisteredPdfHash ? exactPdfByteMatch : null) : false,
+        pdfByteTampered,
+        uploadedPdfSha256: fileHash,
+        uploadedPdfBuffer: buffer,
+      },
+      'FILE_UPLOAD',
+      context
+    );
   }
 
   /**
    * Core 12-Step Reasoning Verification Engine Pipeline
    */
   private async runVerificationPipeline(
-    target: { canonicalHash?: string; searchIdentifier?: string; rawPayload?: any; dbCert?: CertificateRecord | null },
+    target: {
+      canonicalHash?: string;
+      searchIdentifier?: string;
+      rawPayload?: any;
+      dbCert?: CertificateRecord | null;
+      qrToken?: string | null;
+      verificationUrl?: string | null;
+      pdfByteMatch?: boolean | null;
+      pdfByteTampered?: boolean;
+      uploadedPdfSha256?: string | null;
+      uploadedPdfBuffer?: Buffer;
+    },
     method: 'CERTIFICATE_ID' | 'QR_CODE' | 'FILE_UPLOAD',
     context?: RequestContext
   ): Promise<VerificationReport> {
-    const verificationId = uuidv4();
+    const verificationId = crypto.randomUUID();
     const steps: VerificationStep[] = [];
 
     let cert = target.dbCert || null;
@@ -302,11 +559,99 @@ export class VerificationService {
       }
     }
 
+    // Step 3b: PDF Byte-Level Integrity Check (QR match alone NEVER validates uploaded PDF)
+    if (method === 'FILE_UPLOAD' && cert) {
+      if (target.pdfByteTampered) {
+        steps.push({
+          stepName: '3b. PDF_BYTE_INTEGRITY_CHECK',
+          status: 'FAILED',
+          description: `COPIED OR MODIFIED PDF DETECTED! Uploaded file SHA-256 (${target.uploadedPdfSha256}) does not match registered authentic PDF SHA-256 (${cert.pdf_hash}). A readable QR code alone does not prove PDF authenticity.`,
+          timestamp: new Date().toISOString()
+        });
+        finalStatus = 'INVALID_HASH';
+      } else if (target.pdfByteMatch === true) {
+        steps.push({
+          stepName: '3b. PDF_BYTE_INTEGRITY_CHECK',
+          status: 'PASSED',
+          description: `Uploaded PDF file bytes match registered authentic PDF SHA-256 (${cert.pdf_hash}).`,
+          timestamp: new Date().toISOString()
+        });
+      } else {
+        steps.push({
+          stepName: '3b. PDF_BYTE_INTEGRITY_CHECK',
+          status: 'WARNING',
+          description: `No registered PDF byte hash stored for this legacy certificate record. Cannot confirm uploaded PDF bytes.`,
+          timestamp: new Date().toISOString()
+        });
+      }
+    }
+
+    // Step 3c: Cryptographic Issuer Attestation Signature (Ed25519) & PDF-native PAdES Signature Check
+    let signatureValid: boolean | null = null;
+    let padesValid: boolean | null = null;
+    if (cert && cert.signature && cert.attestation_payload && cert.signing_key_id) {
+      const keyRec = await InstitutionKeyRepository.findByKeyId(cert.signing_key_id);
+      if (!keyRec) {
+        signatureValid = false;
+        steps.push({
+          stepName: '3c. ISSUER_ATTESTATION_SIGNATURE',
+          status: 'FAILED',
+          description: `Signing key (${cert.signing_key_id}) not found in trusted institution key registry.`,
+          timestamp: new Date().toISOString()
+        });
+        finalStatus = 'SUSPICIOUS';
+      } else if (keyRec.institution_id !== cert.institution_id) {
+        signatureValid = false;
+        steps.push({
+          stepName: '3c. ISSUER_ATTESTATION_SIGNATURE',
+          status: 'FAILED',
+          description: `Signing key (${cert.signing_key_id}) does not belong to issuing institution (${cert.institution_id}).`,
+          timestamp: new Date().toISOString()
+        });
+        finalStatus = 'SUSPICIOUS';
+      } else {
+        signatureValid = CryptoSignatureService.verifyAttestationSignature(
+          cert.attestation_payload,
+          cert.signature,
+          keyRec.public_key_pem
+        );
+        steps.push({
+          stepName: '3c. ISSUER_ATTESTATION_SIGNATURE',
+          status: signatureValid ? 'PASSED' : 'FAILED',
+          description: signatureValid
+            ? `Valid Ed25519 issuer attestation signed with key ${cert.signing_key_id}.`
+            : `INVALID SIGNATURE! Ed25519 issuer attestation failed verification against key ${cert.signing_key_id}.`,
+          timestamp: new Date().toISOString()
+        });
+        if (!signatureValid) {
+          finalStatus = 'INVALID_HASH';
+        }
+      }
+
+      // If verifying an uploaded PDF, also validate PDF-native PAdES /ByteRange signature
+      if (method === 'FILE_UPLOAD' && target.uploadedPdfBuffer && cert.pades_signed) {
+        const padesCheck = CryptoSignatureService.verifyPdfPAdESSignature(
+          target.uploadedPdfBuffer,
+          keyRec?.signing_cert_pem || null
+        );
+        padesValid = padesCheck.isValid;
+        steps.push({
+          stepName: '3d. PDF_NATIVE_PADES_SIGNATURE',
+          status: padesCheck.isValid ? 'PASSED' : 'FAILED',
+          description: padesCheck.reason,
+          timestamp: new Date().toISOString()
+        });
+        if (!padesCheck.isValid && finalStatus === 'VALID') {
+          finalStatus = 'INVALID_HASH';
+        }
+      }
+    }
+
     // Step 4: IPFS Payload Retrieval & Verification
     let ipfsCid = cert?.ipfs_cid || null;
     if (ipfsCid) {
       try {
-        const ipfsContent = await this.ipfsService.retrieveContent(ipfsCid);
+        const ipfsContent = await IpfsService.retrieveContent(ipfsCid);
         const ipfsJson = JSON.parse(ipfsContent.toString('utf-8'));
         const ipfsComputedHash = this.computeHashOfAnyPayload(ipfsJson);
 
@@ -472,7 +817,7 @@ export class VerificationService {
     const isAuthentic = finalStatus === 'VALID';
     switch (finalStatus) {
       case 'VALID':
-        explanation = 'The academic certificate is 100% AUTHENTIC, valid, and cryptographically verified on IPFS and the EVM Blockchain.';
+        explanation = 'The academic certificate is AUTHENTIC, valid, and verified against registered records.';
         break;
       case 'REVOKED':
         explanation = `The certificate was REVOKED by the issuing institution. Revocation rationale: "${cert?.revocation_reason || 'Administrative revocation'}".`;
@@ -481,7 +826,9 @@ export class VerificationService {
         explanation = `The certificate reached its expiration date on ${cert?.expires_at} and is no longer valid.`;
         break;
       case 'INVALID_HASH':
-        explanation = 'CRITICAL WARNING: Certificate tampering detected! The computed canonical hash does not match stored records.';
+        explanation = target.pdfByteTampered
+          ? `CRITICAL WARNING: Uploaded PDF bytes do NOT match the registered authentic PDF for ${cert?.certificate_number}. A readable QR code alone never proves PDF authenticity.`
+          : 'CRITICAL WARNING: Certificate tampering detected! The computed canonical hash does not match stored records.';
         break;
       case 'SUSPICIOUS':
         explanation = 'SUSPICIOUS CREDENTIAL: IPFS metadata does not match on-chain cryptographic hashes.';
@@ -489,6 +836,20 @@ export class VerificationService {
       default:
         explanation = 'The specified certificate could not be verified.';
         break;
+    }
+
+    let resolvedQrToken = target.qrToken || null;
+    let resolvedVerifyUrl = target.verificationUrl || null;
+    if (cert && !resolvedQrToken) {
+      try {
+        const activeToken = await QrTokenRepository.findLatestByCertificateId(cert.id);
+        if (activeToken) {
+          resolvedQrToken = activeToken.token;
+          resolvedVerifyUrl = QrTokenService.buildVerificationUrl(activeToken.token);
+        }
+      } catch {
+        // Non-fatal
+      }
     }
 
     return this.finalizeReport(
@@ -506,7 +867,12 @@ export class VerificationService {
       steps,
       method,
       context,
-      cert ? { isRevoked: cert.status === 'REVOKED' || (cert as any).is_revoked === 1, reason: cert.revocation_reason || undefined, revokedAt: cert.revoked_at || undefined } : null
+      cert ? { isRevoked: cert.status === 'REVOKED' || (cert as any).is_revoked === 1, reason: cert.revocation_reason || undefined, revokedAt: cert.revoked_at || undefined } : null,
+      resolvedQrToken,
+      resolvedVerifyUrl,
+      target.pdfByteMatch ?? null,
+      signatureValid,
+      padesValid
     );
   }
 
@@ -528,7 +894,12 @@ export class VerificationService {
     steps: VerificationStep[],
     method: 'CERTIFICATE_ID' | 'QR_CODE' | 'FILE_UPLOAD',
     context?: RequestContext,
-    revocationDetails?: any
+    revocationDetails?: any,
+    qrToken?: string | null,
+    verificationUrl?: string | null,
+    pdfIntegrityMatch?: boolean | null,
+    signatureValid?: boolean | null,
+    padesValid?: boolean | null
   ): Promise<VerificationReport> {
     let dbStatus: 'VERIFIED' | 'TAMPERED' | 'REVOKED' | 'NOT_FOUND' = 'NOT_FOUND';
     if (finalStatus === 'VALID') dbStatus = 'VERIFIED';
@@ -541,7 +912,7 @@ export class VerificationService {
         certificate_id: certificateId,
         verification_method: method,
         result_status: dbStatus,
-        input_identifier: canonicalHash || certificateNumber || certificateId || 'PAYLOAD',
+        input_identifier: qrToken || canonicalHash || certificateNumber || certificateId || 'PAYLOAD',
         verified_by_user_id: context?.verifiedByUserId || null,
         ip_address: context?.ipAddress || null,
         user_agent: context?.userAgent || null,
@@ -560,6 +931,11 @@ export class VerificationService {
       canonicalHash,
       ipfsCid,
       onChainTxHash,
+      qrToken: qrToken || null,
+      verificationUrl: verificationUrl || null,
+      pdfIntegrityMatch: pdfIntegrityMatch ?? null,
+      signatureValid: signatureValid ?? null,
+      padesValid: padesValid ?? null,
       issuerDetails,
       studentDetails,
       revocationDetails: revocationDetails || null,

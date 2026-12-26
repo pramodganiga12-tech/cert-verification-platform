@@ -1,4 +1,6 @@
 import { getDb } from '../config/database.js';
+import { BlockchainService, BlockchainHealthStatus } from './BlockchainService.js';
+import { IpfsService, IpfsHealthResult } from './ipfs.service.js';
 
 export interface HealthStatus {
   status: 'healthy' | 'degraded' | 'unhealthy';
@@ -9,6 +11,8 @@ export interface HealthStatus {
     connected: boolean;
     tablesCount: number;
   };
+  blockchain: BlockchainHealthStatus;
+  ipfs: IpfsHealthResult;
   memoryUsage: {
     rssMb: number;
     heapTotalMb: number;
@@ -31,8 +35,17 @@ export class HealthService {
       dbConnected = false;
     }
 
+    const [blockchain, ipfs] = await Promise.all([
+      BlockchainService.getInstance().checkNodeHealth(),
+      IpfsService.checkNodeHealth(),
+    ]);
+
+    const degradedStrict =
+      (blockchain.strictMode && blockchain.mode === 'UNAVAILABLE') ||
+      (ipfs.strictMode && ipfs.mode === 'UNAVAILABLE');
+
     return {
-      status: dbConnected ? 'healthy' : 'degraded',
+      status: dbConnected ? (degradedStrict ? 'degraded' : 'healthy') : 'unhealthy',
       uptimeSeconds: Math.floor(process.uptime()),
       timestamp: new Date().toISOString(),
       environment: process.env.NODE_ENV || 'development',
@@ -40,6 +53,8 @@ export class HealthService {
         connected: dbConnected,
         tablesCount,
       },
+      blockchain,
+      ipfs,
       memoryUsage: {
         rssMb: Math.round((memory.rss / 1024 / 1024) * 100) / 100,
         heapTotalMb: Math.round((memory.heapTotal / 1024 / 1024) * 100) / 100,

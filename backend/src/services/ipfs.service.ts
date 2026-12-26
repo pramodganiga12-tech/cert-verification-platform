@@ -2,27 +2,48 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { env } from '../config/env.js';
+import { AppError } from '../errors/AppError.js';
 import { Logger } from '../utils/logger.js';
 import { canonicalizeJSON } from '../utils/canonicalize.js';
+
+export type IpfsMode = 'DAEMON' | 'PINATA' | 'FALLBACK';
 
 export interface IpfsAddResult {
   cid: string;
   size: number;
-  mode: 'DAEMON' | 'FALLBACK';
+  mode: IpfsMode;
 }
 
-function computeFallbackCID(content: Buffer): string {
+export interface IpfsHealthResult {
+  online: boolean;
+  mode: IpfsMode | 'UNAVAILABLE';
+  version?: string;
+  pinataConfigured: boolean;
+  strictMode: boolean;
+}
+
+const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+
+/**
+ * Compute a spec-compliant CIDv0 (SHA-256 multihash 0x12 0x20 + 32-byte digest, Base58BTC encoded).
+ * Fixes the prior double-"Qm" prefix bug (`QmQm...`).
+ */
+export function computeDeterministicCidV0(content: Buffer): string {
   const hashHex = crypto.createHash('sha256').update(content).digest('hex');
-  // Base58 alphabet for multihash representation
-  const ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-  let num = BigInt('0x1220' + hashHex); // 0x12 = sha2-256, 0x20 = 32 bytes length
+  const multihashHex = `1220${hashHex}`;
+  let num = BigInt(`0x${multihashHex}`);
   let encoded = '';
   while (num > 0n) {
     const remainder = Number(num % 58n);
     num = num / 58n;
-    encoded = ALPHABET[remainder] + encoded;
+    encoded = BASE58_ALPHABET[remainder] + encoded;
   }
-  return `Qm${encoded.substring(0, 44)}`;
+  return encoded;
+}
+
+export function isValidCid(cid: string): boolean {
+  const trimmed = (cid || '').trim();
+  return /^Qm[1-9A-HJ-NP-Za-km-z]{44}$/.test(trimmed) || /^bafy[a-z2-7]{50,}$/.test(trimmed);
 }
 
 export class IpfsService {
@@ -34,62 +55,133 @@ export class IpfsService {
     return storageDir;
   }
 
-  static async checkNodeHealth(): Promise<{ online: boolean; mode: 'DAEMON' | 'FALLBACK'; version?: string }> {
+  private static hasPinataConfig(): boolean {
+    return Boolean(env.PINATA_JWT || (env.PINATA_API_KEY && env.PINATA_SECRET_KEY));
+  }
+
+  private static getPinataAuthHeaders(): Record<string, string> {
+    if (env.PINATA_JWT) {
+      return { Authorization: `Bearer ${env.PINATA_JWT}` };
+    }
+    return {
+      pinata_api_key: env.PINATA_API_KEY,
+      pinata_secret_api_key: env.PINATA_SECRET_KEY,
+    };
+  }
+
+  static async checkNodeHealth(): Promise<IpfsHealthResult> {
+    const pinataConfigured = this.hasPinataConfig();
     try {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 1500);
-
       const res = await fetch(`${env.IPFS_API_URL}/api/v0/version`, {
         method: 'POST',
         signal: controller.signal,
       });
-
       clearTimeout(timeoutId);
 
       if (res.ok) {
         const body = (await res.json()) as { Version: string };
-        return { online: true, mode: 'DAEMON', version: body.Version };
+        return {
+          online: true,
+          mode: 'DAEMON',
+          version: body.Version,
+          pinataConfigured,
+          strictMode: env.IPFS_STRICT,
+        };
       }
     } catch {
-      // IPFS daemon is not running locally
+      // Local IPFS daemon unavailable
     }
 
-    return { online: false, mode: 'FALLBACK' };
+    if (pinataConfigured) {
+      return {
+        online: true,
+        mode: 'PINATA',
+        pinataConfigured: true,
+        strictMode: env.IPFS_STRICT,
+      };
+    }
+
+    return {
+      online: false,
+      mode: env.IPFS_STRICT ? 'UNAVAILABLE' : 'FALLBACK',
+      pinataConfigured: false,
+      strictMode: env.IPFS_STRICT,
+    };
   }
 
-  static async uploadBuffer(buffer: Buffer, _filename = 'file.bin'): Promise<IpfsAddResult> {
-    const health = await this.checkNodeHealth();
+  static async uploadBuffer(buffer: Buffer, filename = 'file.bin'): Promise<IpfsAddResult> {
+    // 1. Try local IPFS daemon first
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 2500);
+      const formData = new FormData();
+      formData.append('file', new Blob([buffer]), filename);
+      const res = await fetch(`${env.IPFS_API_URL}/api/v0/add?pin=true`, {
+        method: 'POST',
+        body: formData,
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
 
-    if (health.online) {
+      if (res.ok) {
+        const body = (await res.json()) as { Hash: string; Size: string };
+        Logger.info(`[IPFS] Uploaded to local daemon CID: ${body.Hash}`);
+        return {
+          cid: body.Hash,
+          size: parseInt(body.Size, 10) || buffer.length,
+          mode: 'DAEMON',
+        };
+      }
+    } catch {
+      // Continue to Pinata or dev fallback
+    }
+
+    // 2. Try Pinata pinning API when configured
+    if (this.hasPinataConfig()) {
       try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 8000);
         const formData = new FormData();
-        const blob = new Blob([buffer]);
-        formData.append('file', blob, _filename);
-
-        const res = await fetch(`${env.IPFS_API_URL}/api/v0/add?pin=true`, {
+        formData.append('file', new Blob([buffer]), filename);
+        const res = await fetch('https://api.pinata.cloud/pinning/pinFileToIPFS', {
           method: 'POST',
+          headers: this.getPinataAuthHeaders(),
           body: formData,
+          signal: controller.signal,
         });
+        clearTimeout(timeoutId);
 
         if (res.ok) {
-          const body = (await res.json()) as { Hash: string; Size: string };
-          Logger.info(`[IPFS] Uploaded to local daemon CID: ${body.Hash}`);
+          const body = (await res.json()) as { IpfsHash: string; PinSize: number };
+          Logger.info(`[IPFS Pinata] Pinned content CID: ${body.IpfsHash}`);
           return {
-            cid: body.Hash,
-            size: parseInt(body.Size, 10),
-            mode: 'DAEMON',
+            cid: body.IpfsHash,
+            size: body.PinSize || buffer.length,
+            mode: 'PINATA',
           };
         }
-      } catch (err) {
-        Logger.warn('[IPFS] Daemon upload failed, falling back to local IPFS storage:', err);
+        Logger.warn(`[IPFS Pinata] Pin request returned HTTP ${res.status}`);
+      } catch (err: unknown) {
+        Logger.warn('[IPFS Pinata] Upload failed:', err instanceof Error ? err.message : String(err));
       }
     }
 
-    // Fallback mode
-    const cid = computeFallbackCID(buffer);
+    // 3. Reject fallback in strict / production mode (never fake persistence)
+    if (env.IPFS_STRICT) {
+      throw new AppError(
+        'IPFS storage unavailable: neither local IPFS daemon nor Pinata pinning service accepted the upload. Fallback is disabled in strict/production mode.',
+        503,
+        'IPFS_UNAVAILABLE'
+      );
+    }
+
+    // 4. Development-only local content-addressed storage with valid CIDv0
+    const cid = computeDeterministicCidV0(buffer);
     const filePath = path.join(this.getFallbackStorageDir(), cid);
     fs.writeFileSync(filePath, buffer);
-    Logger.info(`[IPFS Fallback] Stored content locally with CID: ${cid}`);
+    Logger.warn(`[IPFS DEV FALLBACK] Stored content locally with CIDv0: ${cid} (NOT pinned to live IPFS/Pinata)`);
 
     return {
       cid,
@@ -105,29 +197,54 @@ export class IpfsService {
   }
 
   static async retrieveContent(cid: string): Promise<Buffer> {
-    const health = await this.checkNodeHealth();
+    const cleanCid = (cid || '').trim();
+    if (!cleanCid) {
+      throw new AppError('IPFS CID is required for retrieval', 400, 'INVALID_CID');
+    }
 
-    if (health.online) {
+    // 1. Try local IPFS daemon API
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 2000);
+      const res = await fetch(`${env.IPFS_API_URL}/api/v0/cat?arg=${encodeURIComponent(cleanCid)}`, {
+        method: 'POST',
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+      if (res.ok) {
+        return Buffer.from(await res.arrayBuffer());
+      }
+    } catch {
+      // Try HTTP gateway fallbacks
+    }
+
+    // 2. Try configured local & Pinata gateways if reachable
+    const gateways = [`${env.IPFS_GATEWAY_URL}/ipfs/${encodeURIComponent(cleanCid)}`];
+    if (this.hasPinataConfig()) {
+      gateways.push(`${env.PINATA_GATEWAY_URL}/ipfs/${encodeURIComponent(cleanCid)}`);
+    }
+    for (const url of gateways) {
       try {
-        const res = await fetch(`${env.IPFS_API_URL}/api/v0/cat?arg=${encodeURIComponent(cid)}`, {
-          method: 'POST',
-        });
-
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 2500);
+        const res = await fetch(url, { signal: controller.signal });
+        clearTimeout(timeoutId);
         if (res.ok) {
-          const arrayBuffer = await res.arrayBuffer();
-          return Buffer.from(arrayBuffer);
+          return Buffer.from(await res.arrayBuffer());
         }
-      } catch (err) {
-        Logger.warn(`[IPFS] Daemon retrieval for CID ${cid} failed, attempting local fallback store:`, err);
+      } catch {
+        // Continue recovery attempts
       }
     }
 
-    // Retrieve from Fallback Storage
-    const filePath = path.join(this.getFallbackStorageDir(), cid);
-    if (!fs.existsSync(filePath)) {
-      throw new Error(`Content with IPFS CID '${cid}' not found in daemon or fallback store`);
+    // 3. Development-only local store recovery
+    if (!env.IPFS_STRICT) {
+      const filePath = path.join(this.getFallbackStorageDir(), cleanCid);
+      if (fs.existsSync(filePath)) {
+        return fs.readFileSync(filePath);
+      }
     }
 
-    return fs.readFileSync(filePath);
+    throw new AppError(`Content with IPFS CID '${cleanCid}' could not be retrieved from daemon, gateway, or store`, 502, 'IPFS_RETRIEVAL_FAILED');
   }
 }
