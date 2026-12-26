@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Html5Qrcode, CameraDevice } from 'html5-qrcode';
+import jsQR from 'jsqr';
 import {
   Camera,
   CameraOff,
@@ -73,6 +74,87 @@ function checkCameraSupport(): { supported: boolean; reason: string | null } {
     };
   }
   return { supported: true, reason: null };
+}
+
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const ALLOWED_IMAGE_EXT = /\.(png|jpe?g|webp)$/i;
+
+function isSupportedImageFile(file: File): boolean {
+  const mime = (file.type || '').toLowerCase();
+  if (mime === 'image/png' || mime === 'image/jpeg' || mime === 'image/jpg' || mime === 'image/webp') {
+    return true;
+  }
+  return ALLOWED_IMAGE_EXT.test(file.name || '');
+}
+
+async function decodeQrClientSideCanvas(file: File): Promise<string | null> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') return null;
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Invalid or corrupted image file'));
+      el.src = objectUrl;
+    });
+
+    const maxEdge = 1600;
+    const scale = Math.min(1, maxEdge / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+    const width = Math.max(1, Math.round(img.naturalWidth * scale));
+    const height = Math.max(1, Math.round(img.naturalHeight * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const imageData = ctx.getImageData(0, 0, width, height);
+    const direct = jsQR(imageData.data, width, height, { inversionAttempts: 'attemptBoth' });
+    if (direct?.data) return direct.data;
+
+    // Contrast-stretched binarized grayscale pass for noisy/low-contrast images
+    const enhanced = new Uint8ClampedArray(imageData.data.length);
+    let minLum = 255;
+    let maxLum = 0;
+    for (let i = 0; i < imageData.data.length; i += 4) {
+      const lum = 0.299 * imageData.data[i] + 0.587 * imageData.data[i + 1] + 0.114 * imageData.data[i + 2];
+      if (lum < minLum) minLum = lum;
+      if (lum > maxLum) maxLum = lum;
+    }
+    const threshold = minLum + Math.max(1, maxLum - minLum) * 0.52;
+    for (let i = 0; i < imageData.data.length; i += 4) {
+      const lum = 0.299 * imageData.data[i] + 0.587 * imageData.data[i + 1] + 0.114 * imageData.data[i + 2];
+      const v = lum < threshold ? 0 : 255;
+      enhanced[i] = v;
+      enhanced[i + 1] = v;
+      enhanced[i + 2] = v;
+      enhanced[i + 3] = 255;
+    }
+
+    const binarized = jsQR(enhanced, width, height, { inversionAttempts: 'attemptBoth' });
+    if (binarized?.data) return binarized.data;
+
+    // Bottom-right crop pass for full certificate screenshots
+    if (width >= 240 && height >= 240) {
+      const sx = Math.floor(width * 0.6);
+      const sy = Math.floor(height * 0.55);
+      const cw = width - sx;
+      const ch = height - sy;
+      const crop = ctx.getImageData(sx, sy, cw, ch);
+      const croppedHit = jsQR(crop.data, cw, ch, { inversionAttempts: 'attemptBoth' });
+      if (croppedHit?.data) return croppedHit.data;
+    }
+
+    return null;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
 }
 
 export const QrScannerPanel: React.FC<QrScannerPanelProps> = ({
@@ -303,8 +385,20 @@ export const QrScannerPanel: React.FC<QrScannerPanelProps> = ({
   };
 
   const handleQrImageUpload = async (file: File) => {
-    if (!file.type.startsWith('image/')) {
-      const msg = 'Please upload a valid image file (PNG, JPEG, or WebP) containing a QR code.';
+    if (!file || file.size === 0) {
+      const msg = 'Uploaded QR image file is empty. Please select a valid PNG, JPG, or WebP image.';
+      setLocalError(msg);
+      onError(msg);
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      const msg = 'Image file exceeds the 10 MB upload limit. Please upload a smaller QR image.';
+      setLocalError(msg);
+      onError(msg);
+      return;
+    }
+    if (!isSupportedImageFile(file)) {
+      const msg = 'Unsupported file format. Please upload a PNG, JPG, JPEG, or WebP image containing a QR code.';
       setLocalError(msg);
       onError(msg);
       return;
@@ -315,17 +409,28 @@ export const QrScannerPanel: React.FC<QrScannerPanelProps> = ({
     setIsDecodingFile(true);
 
     try {
+      // Pass 1: Client-side offscreen canvas multi-pass jsQR (supports PNG, JPG, JPEG, WebP)
       let decoded: string | null = null;
-      const tempScanner = new Html5Qrcode(fileDecodeElementId, { verbose: false });
+      let imageCorrupted = false;
       try {
-        decoded = await tempScanner.scanFile(file, false);
+        decoded = await decodeQrClientSideCanvas(file);
       } catch {
-        decoded = null;
-      } finally {
+        imageCorrupted = true;
+      }
+
+      // Pass 2: Client-side html5-qrcode file decoder fallback
+      if (!decoded && !imageCorrupted) {
+        const tempScanner = new Html5Qrcode(fileDecodeElementId, { verbose: false });
         try {
-          tempScanner.clear();
+          decoded = await tempScanner.scanFile(file, false);
         } catch {
-          // Ignore DOM cleanup issue
+          decoded = null;
+        } finally {
+          try {
+            tempScanner.clear();
+          } catch {
+            // Ignore DOM cleanup issue
+          }
         }
       }
 
@@ -334,8 +439,18 @@ export const QrScannerPanel: React.FC<QrScannerPanelProps> = ({
         return;
       }
 
-      // Server-side multi-pass PNG fallback for noisy, tinted, or low-resolution scans
-      if (file.type === 'image/png') {
+      // Pass 3: Server-side multi-pass fallback for PNG and JPG/JPEG images
+      const lowerName = (file.name || '').toLowerCase();
+      const mime = (file.type || '').toLowerCase();
+      const canUseServerFallback =
+        mime === 'image/png' ||
+        mime === 'image/jpeg' ||
+        mime === 'image/jpg' ||
+        lowerName.endsWith('.png') ||
+        lowerName.endsWith('.jpg') ||
+        lowerName.endsWith('.jpeg');
+
+      if (canUseServerFallback) {
         setLocalStatus('Running enhanced multi-pass server QR decoder...');
         onVerificationStart();
         const report = await VerificationApiService.verifyByQRImage(file);
@@ -346,7 +461,11 @@ export const QrScannerPanel: React.FC<QrScannerPanelProps> = ({
         return;
       }
 
-      throw new Error('No readable QR code was found in the uploaded image. Try a clearer, well-lit crop.');
+      throw new Error(
+        imageCorrupted
+          ? 'Uploaded image appears corrupted or unreadable.'
+          : 'No readable QR code was found in the uploaded WebP image. Try a clearer crop or PNG/JPG export.'
+      );
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Failed to decode QR code from image.';
       if (mountedRef.current) {
@@ -414,8 +533,12 @@ export const QrScannerPanel: React.FC<QrScannerPanelProps> = ({
 
   return (
     <div className="space-y-4 font-sans">
-      {/* Hidden scratch node required by Html5Qrcode.scanFile */}
-      <div id={fileDecodeElementId} className="hidden" aria-hidden="true" />
+      {/* Off-screen scratch node (not display:none) required by Html5Qrcode.scanFile */}
+      <div
+        id={fileDecodeElementId}
+        className="sr-only pointer-events-none"
+        aria-hidden="true"
+      />
 
       {/* Mode Switcher */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-1 bg-glass-input border border-glass rounded-2xl">
@@ -558,7 +681,7 @@ export const QrScannerPanel: React.FC<QrScannerPanelProps> = ({
             {isDecodingFile ? 'Decoding QR image...' : 'Upload QR Code Image (PNG / JPG / WebP)'}
           </p>
           <p className="text-xs text-slate-400 mt-1 font-mono">
-            Client-side decoder with enhanced multi-pass server fallback for PNG scans.
+            Supports PNG, JPG, JPEG, and WebP with client-side multi-pass decoding and server fallback for PNG/JPEG.
           </p>
         </label>
       )}

@@ -1,15 +1,33 @@
 import { Request, Response, NextFunction } from 'express';
-import { VerificationService } from '../services/VerificationService.js';
+import { VerificationService, VerificationReport } from '../services/VerificationService.js';
 import { QrTokenService } from '../services/qrToken.service.js';
-import { ApiResponse } from '../utils/apiResponse.js';
 import { AppError } from '../errors/AppError.js';
 
 const verificationService = new VerificationService();
 
+function sendVerificationResponse(res: Response, report: VerificationReport, message: string): void {
+  const statusLabel =
+    report.finalStatus === 'VALID'
+      ? 'VERIFIED'
+      : report.finalStatus === 'INVALID_HASH'
+      ? 'TAMPERED'
+      : report.finalStatus;
+
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.status(200).json({
+    success: true,
+    status: statusLabel,
+    certificate: report.certificateId ? report : null,
+    data: report,
+    message,
+    timestamp: new Date().toISOString(),
+  });
+}
+
 export class VerificationController {
   public static async verifyByHash(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      const { hash } = req.body;
+      const { hash } = req.body || {};
       if (!hash || typeof hash !== 'string') {
         throw new AppError('Canonical SHA-256 hash parameter is required', 400, 'BAD_REQUEST');
       }
@@ -17,10 +35,10 @@ export class VerificationController {
       const report = await verificationService.verifyByHash(hash, {
         ipAddress: req.ip,
         userAgent: req.headers['user-agent'],
-        verifiedByUserId: (req as any).user?.id
+        verifiedByUserId: req.user?.id,
       });
 
-      ApiResponse.success(res, report, 'Verification complete');
+      sendVerificationResponse(res, report, 'Verification complete');
     } catch (error) {
       next(error);
     }
@@ -28,7 +46,7 @@ export class VerificationController {
 
   public static async verifyByQR(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      const { qrData } = req.body;
+      const { qrData } = req.body || {};
       if (!qrData || typeof qrData !== 'string') {
         throw new AppError('QR code content parameter (qrData) is required', 400, 'BAD_REQUEST');
       }
@@ -36,10 +54,14 @@ export class VerificationController {
       const report = await verificationService.verifyByQR(qrData, {
         ipAddress: req.ip,
         userAgent: req.headers['user-agent'],
-        verifiedByUserId: (req as any).user?.id
+        verifiedByUserId: req.user?.id,
       });
 
-      ApiResponse.success(res, report, 'QR code verification complete');
+      sendVerificationResponse(
+        res,
+        report,
+        report.isAuthentic ? 'Certificate identified successfully' : report.explanation
+      );
     } catch (error) {
       next(error);
     }
@@ -52,18 +74,36 @@ export class VerificationController {
         throw new AppError('QR code image file parameter (image) is required', 400, 'BAD_REQUEST');
       }
 
-      const decoded = QrTokenService.decodeQrFromPngBuffer(buffer);
-      if (!decoded) {
+      const decodeResult = QrTokenService.decodeQrFromImageBuffer(buffer);
+      if (decodeResult.corrupted) {
+        throw new AppError(
+          'Uploaded file is corrupted or not a valid PNG/JPEG image.',
+          400,
+          'INVALID_IMAGE'
+        );
+      }
+      if (decodeResult.unsupportedServerFormat) {
+        throw new AppError(
+          'No readable QR code detected in the WebP image. Upload a PNG or JPEG image for enhanced server-side decoding.',
+          422,
+          'QR_NOT_FOUND'
+        );
+      }
+      if (!decodeResult.decoded) {
         throw new AppError('No readable QR code could be detected in the uploaded image', 422, 'QR_NOT_FOUND');
       }
 
-      const report = await verificationService.verifyByQR(decoded, {
+      const report = await verificationService.verifyByQR(decodeResult.decoded, {
         ipAddress: req.ip,
         userAgent: req.headers['user-agent'],
-        verifiedByUserId: (req as any).user?.id
+        verifiedByUserId: req.user?.id,
       });
 
-      ApiResponse.success(res, report, 'QR image verification complete');
+      sendVerificationResponse(
+        res,
+        report,
+        report.isAuthentic ? 'Certificate identified successfully' : report.explanation
+      );
     } catch (error) {
       next(error);
     }
@@ -79,10 +119,10 @@ export class VerificationController {
       const report = await verificationService.verifyByToken(token, {
         ipAddress: req.ip,
         userAgent: req.headers['user-agent'],
-        verifiedByUserId: (req as any).user?.id
+        verifiedByUserId: req.user?.id,
       });
 
-      ApiResponse.success(res, report, 'Verification token lookup complete');
+      sendVerificationResponse(res, report, 'Verification token lookup complete');
     } catch (error) {
       next(error);
     }
@@ -90,7 +130,7 @@ export class VerificationController {
 
   public static async verifyByJSON(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      const payload = req.body.certificateData || req.body;
+      const payload = req.body?.certificateData || req.body;
       if (!payload || typeof payload !== 'object') {
         throw new AppError('Certificate JSON data parameter is required', 400, 'BAD_REQUEST');
       }
@@ -98,10 +138,10 @@ export class VerificationController {
       const report = await verificationService.verifyByJSON(payload, {
         ipAddress: req.ip,
         userAgent: req.headers['user-agent'],
-        verifiedByUserId: (req as any).user?.id
+        verifiedByUserId: req.user?.id,
       });
 
-      ApiResponse.success(res, report, 'JSON certificate payload verification complete');
+      sendVerificationResponse(res, report, 'JSON certificate payload verification complete');
     } catch (error) {
       next(error);
     }
@@ -112,21 +152,21 @@ export class VerificationController {
       let buffer: Buffer | null = null;
       if (req.file) {
         buffer = req.file.buffer;
-      } else if (req.body.pdfBase64) {
+      } else if (req.body?.pdfBase64) {
         buffer = Buffer.from(req.body.pdfBase64, 'base64');
       }
 
-      if (!buffer) {
+      if (!buffer || buffer.length === 0) {
         throw new AppError('PDF file or pdfBase64 parameter is required', 400, 'BAD_REQUEST');
       }
 
       const report = await verificationService.verifyByPDFBuffer(buffer, {
         ipAddress: req.ip,
         userAgent: req.headers['user-agent'],
-        verifiedByUserId: (req as any).user?.id
+        verifiedByUserId: req.user?.id,
       });
 
-      ApiResponse.success(res, report, 'PDF certificate verification complete');
+      sendVerificationResponse(res, report, 'PDF certificate verification complete');
     } catch (error) {
       next(error);
     }
@@ -142,13 +182,12 @@ export class VerificationController {
       const report = await verificationService.verifyByCertificateId(certificateId, {
         ipAddress: req.ip,
         userAgent: req.headers['user-agent'],
-        verifiedByUserId: (req as any).user?.id
+        verifiedByUserId: req.user?.id,
       });
 
-      ApiResponse.success(res, report, 'Certificate ID verification complete');
+      sendVerificationResponse(res, report, 'Certificate ID verification complete');
     } catch (error) {
       next(error);
     }
   }
 }
-

@@ -2,7 +2,15 @@ import { Router } from 'express';
 import multer from 'multer';
 import { VerificationController } from '../controllers/VerificationController.js';
 
-const upload = multer({ storage: multer.memoryStorage() });
+export const MAX_VERIFICATION_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_VERIFICATION_UPLOAD_BYTES,
+    files: 1,
+  },
+});
 
 export const verificationRoutes = Router();
 

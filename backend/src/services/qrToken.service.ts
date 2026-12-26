@@ -1,9 +1,17 @@
 import crypto from 'crypto';
 import jsQR from 'jsqr';
 import { PNG } from 'pngjs';
+import jpeg from 'jpeg-js';
 import { PDFParse } from 'pdf-parse';
 import { env } from '../config/env.js';
 import { QrTokenRecord, QrTokenRepository } from '../repositories/QrTokenRepository.js';
+
+export type ImageQrDecodeResult = {
+  decoded: string | null;
+  format: 'PNG' | 'JPEG' | 'WEBP' | 'UNKNOWN';
+  corrupted: boolean;
+  unsupportedServerFormat: boolean;
+};
 
 // Base64url opaque token: 24 random bytes = 32 chars (192 bits of entropy)
 const OPAQUE_TOKEN_RE = /^[A-Za-z0-9_-]{24,64}$/;
@@ -184,81 +192,140 @@ export class QrTokenService {
     return { kind: 'INVALID', reason: 'Unrecognized QR code format' };
   }
 
+  private static decodeQrFromRgba(fullData: Uint8ClampedArray, width: number, height: number): string | null {
+    const tryDecode = (data: Uint8ClampedArray, w: number, h: number): string | null => {
+      const res = jsQR(data, w, h, { inversionAttempts: 'attemptBoth' });
+      return res ? res.data : null;
+    };
+
+    // Pass 1: Direct full-frame decode
+    const direct = tryDecode(fullData, width, height);
+    if (direct) return direct;
+
+    // Pass 2: Contrast-stretched / binarized pass for noisy or paper-tinted scans
+    const enhanced = new Uint8ClampedArray(fullData.length);
+    let minLum = 255;
+    let maxLum = 0;
+    for (let i = 0; i < fullData.length; i += 4) {
+      const lum = 0.299 * fullData[i] + 0.587 * fullData[i + 1] + 0.114 * fullData[i + 2];
+      if (lum < minLum) minLum = lum;
+      if (lum > maxLum) maxLum = lum;
+    }
+    const range = Math.max(1, maxLum - minLum);
+    const threshold = minLum + range * 0.52;
+    for (let i = 0; i < fullData.length; i += 4) {
+      const lum = 0.299 * fullData[i] + 0.587 * fullData[i + 1] + 0.114 * fullData[i + 2];
+      const v = lum < threshold ? 0 : 255;
+      enhanced[i] = v;
+      enhanced[i + 1] = v;
+      enhanced[i + 2] = v;
+      enhanced[i + 3] = 255;
+    }
+
+    const binarized = tryDecode(enhanced, width, height);
+    if (binarized) return binarized;
+
+    // Pass 3: Bottom-right quadrant crop (locked CertTrust QR card region)
+    if (width >= 200 && height >= 200) {
+      const startX = Math.floor(width * 0.6);
+      const startY = Math.floor(height * 0.55);
+      const cropW = width - startX;
+      const cropH = height - startY;
+      const cropRaw = new Uint8ClampedArray(cropW * cropH * 4);
+      const cropBin = new Uint8ClampedArray(cropW * cropH * 4);
+
+      for (let y = 0; y < cropH; y++) {
+        for (let x = 0; x < cropW; x++) {
+          const srcIdx = ((startY + y) * width + (startX + x)) * 4;
+          const dstIdx = (y * cropW + x) * 4;
+          cropRaw[dstIdx] = fullData[srcIdx];
+          cropRaw[dstIdx + 1] = fullData[srcIdx + 1];
+          cropRaw[dstIdx + 2] = fullData[srcIdx + 2];
+          cropRaw[dstIdx + 3] = 255;
+          cropBin[dstIdx] = enhanced[srcIdx];
+          cropBin[dstIdx + 1] = enhanced[srcIdx + 1];
+          cropBin[dstIdx + 2] = enhanced[srcIdx + 2];
+          cropBin[dstIdx + 3] = 255;
+        }
+      }
+
+      const cropResult = tryDecode(cropRaw, cropW, cropH) || tryDecode(cropBin, cropW, cropH);
+      if (cropResult) return cropResult;
+    }
+
+    return null;
+  }
+
   /**
-   * Decode a QR code from a raw PNG image Buffer using pngjs + jsQR.
-   * Uses a multi-pass strategy (full image, contrast-enhanced grayscale, and lower-right QR region crop)
-   * to improve decoding on tinted, noisy, or low-resolution printed scans.
+   * Detect image format from magic bytes and decode QR codes from PNG or JPEG buffers using multi-pass jsQR.
+   */
+  static decodeQrFromImageBuffer(buffer: Buffer): ImageQrDecodeResult {
+    if (!buffer || buffer.length < 12) {
+      return { decoded: null, format: 'UNKNOWN', corrupted: true, unsupportedServerFormat: false };
+    }
+
+    const isPng =
+      buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47 &&
+      buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a;
+    const isJpeg = buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+    const isWebp =
+      buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buffer.subarray(8, 12).toString('ascii') === 'WEBP';
+
+    if (isPng) {
+      try {
+        const png = PNG.sync.read(buffer);
+        const rgba = new Uint8ClampedArray(png.data.buffer, png.data.byteOffset, png.data.byteLength);
+        return {
+          decoded: this.decodeQrFromRgba(rgba, png.width, png.height),
+          format: 'PNG',
+          corrupted: false,
+          unsupportedServerFormat: false,
+        };
+      } catch {
+        return { decoded: null, format: 'PNG', corrupted: true, unsupportedServerFormat: false };
+      }
+    }
+
+    if (isJpeg) {
+      try {
+        const decodedJpg = jpeg.decode(buffer, { useTArray: true, formatAsRGBA: true });
+        if (!decodedJpg || decodedJpg.width <= 0 || decodedJpg.height <= 0) {
+          return { decoded: null, format: 'JPEG', corrupted: true, unsupportedServerFormat: false };
+        }
+        const rgba = new Uint8ClampedArray(
+          decodedJpg.data.buffer,
+          decodedJpg.data.byteOffset,
+          decodedJpg.data.byteLength
+        );
+        return {
+          decoded: this.decodeQrFromRgba(rgba, decodedJpg.width, decodedJpg.height),
+          format: 'JPEG',
+          corrupted: false,
+          unsupportedServerFormat: false,
+        };
+      } catch {
+        return { decoded: null, format: 'JPEG', corrupted: true, unsupportedServerFormat: false };
+      }
+    }
+
+    if (isWebp) {
+      return {
+        decoded: null,
+        format: 'WEBP',
+        corrupted: false,
+        unsupportedServerFormat: true,
+      };
+    }
+
+    return { decoded: null, format: 'UNKNOWN', corrupted: true, unsupportedServerFormat: false };
+  }
+
+  /**
+   * Backward-compatible PNG/image QR decoder returning the decoded string or null.
    */
   static decodeQrFromPngBuffer(pngBuffer: Buffer): string | null {
-    if (!pngBuffer || pngBuffer.length < 24) return null;
-    try {
-      const png = PNG.sync.read(pngBuffer);
-      const tryDecode = (data: Uint8ClampedArray, w: number, h: number): string | null => {
-        const res = jsQR(data, w, h, { inversionAttempts: 'attemptBoth' });
-        return res ? res.data : null;
-      };
-
-      const fullData = new Uint8ClampedArray(png.data.buffer, png.data.byteOffset, png.data.byteLength);
-
-      // Pass 1: Direct full-frame decode
-      const direct = tryDecode(fullData, png.width, png.height);
-      if (direct) return direct;
-
-      // Pass 2: Contrast-stretched / binarized pass for noisy or paper-tinted scans
-      const enhanced = new Uint8ClampedArray(fullData.length);
-      let minLum = 255;
-      let maxLum = 0;
-      for (let i = 0; i < fullData.length; i += 4) {
-        const lum = 0.299 * fullData[i] + 0.587 * fullData[i + 1] + 0.114 * fullData[i + 2];
-        if (lum < minLum) minLum = lum;
-        if (lum > maxLum) maxLum = lum;
-      }
-      const range = Math.max(1, maxLum - minLum);
-      const threshold = minLum + range * 0.52;
-      for (let i = 0; i < fullData.length; i += 4) {
-        const lum = 0.299 * fullData[i] + 0.587 * fullData[i + 1] + 0.114 * fullData[i + 2];
-        const v = lum < threshold ? 0 : 255;
-        enhanced[i] = v;
-        enhanced[i + 1] = v;
-        enhanced[i + 2] = v;
-        enhanced[i + 3] = 255;
-      }
-
-      const binarized = tryDecode(enhanced, png.width, png.height);
-      if (binarized) return binarized;
-
-      // Pass 3: Bottom-right quadrant crop (locked CertTrust QR card region)
-      if (png.width >= 200 && png.height >= 200) {
-        const startX = Math.floor(png.width * 0.6);
-        const startY = Math.floor(png.height * 0.55);
-        const cropW = png.width - startX;
-        const cropH = png.height - startY;
-        const cropRaw = new Uint8ClampedArray(cropW * cropH * 4);
-        const cropBin = new Uint8ClampedArray(cropW * cropH * 4);
-
-        for (let y = 0; y < cropH; y++) {
-          for (let x = 0; x < cropW; x++) {
-            const srcIdx = ((startY + y) * png.width + (startX + x)) * 4;
-            const dstIdx = (y * cropW + x) * 4;
-            cropRaw[dstIdx] = fullData[srcIdx];
-            cropRaw[dstIdx + 1] = fullData[srcIdx + 1];
-            cropRaw[dstIdx + 2] = fullData[srcIdx + 2];
-            cropRaw[dstIdx + 3] = 255;
-            cropBin[dstIdx] = enhanced[srcIdx];
-            cropBin[dstIdx + 1] = enhanced[srcIdx + 1];
-            cropBin[dstIdx + 2] = enhanced[srcIdx + 2];
-            cropBin[dstIdx + 3] = 255;
-          }
-        }
-
-        const cropResult = tryDecode(cropRaw, cropW, cropH) || tryDecode(cropBin, cropW, cropH);
-        if (cropResult) return cropResult;
-      }
-
-      return null;
-    } catch {
-      return null;
-    }
+    return this.decodeQrFromImageBuffer(pngBuffer).decoded;
   }
 
   /**

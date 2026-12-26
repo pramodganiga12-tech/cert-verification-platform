@@ -34,7 +34,15 @@ export const VerifierQRScannerPage: React.FC = () => {
 
     try {
       const existingRaw = localStorage.getItem('cert_verifier_history');
-      const existing: VerifierHistoryEntry[] = existingRaw ? JSON.parse(existingRaw) : [];
+      let existing: VerifierHistoryEntry[] = [];
+      if (existingRaw) {
+        try {
+          const parsed: unknown = JSON.parse(existingRaw);
+          if (Array.isArray(parsed)) existing = parsed as VerifierHistoryEntry[];
+        } catch {
+          existing = [];
+        }
+      }
       const certId = rep.certificateNumber || rep.certificateId || 'UNKNOWN';
       const newEntry: VerifierHistoryEntry = {
         id: `audit-${Date.now()}`,
